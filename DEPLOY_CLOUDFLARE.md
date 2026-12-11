@@ -1,82 +1,50 @@
-# Запуск бота на Cloudflare
+# Запуск бота на Cloudflare Workers (100% бесплатно, прямо с телефона!)
 
-> **Важно понимать про Cloudflare:**
-> Обычный бесплатный **Cloudflare Workers** (JS/Python Pyodide) не поддерживает нативные C-библиотеки (`Pillow`, `PyAV/libx264`, `aiogram` polling), поэтому запускать этот бот через Cloudflare нужно одним из двух официальных способов ниже.
+Бот переписан под **бесплатный тариф Cloudflare Workers Free** (`$0/мес`) — без Docker и без платного плана Workers Paid (`$5/мес`):
+- Весь бот работает прямо на **Cloudflare Workers** (`worker/src/`).
+- Постоянная база данных пользователей, паков и фоновых задач работает на **SQLite Durable Objects** (доступно на Free-тарифе: 100 000 запросов/день и 5 ГБ SQLite бесплатно).
+- Обработка изображений (PNG, JPG, WebP, пазлы до `10×10`, эмодзи `100×100`, стикеры `512 px` с обводкой/тенью/скруглением) работает через нативные Web Streams и WASM-кодеки (`MozJPEG` + `libwebp`).
+- Анимированные MP4-баннеры (`public/banners/*.mp4`) подключены как **Workers Static Assets** и кэшируются в Telegram по `file_id`.
 
 ---
 
-## Способ 1: Cloudflare Containers (Docker прямо в облаке Cloudflare)
+## Пошаговый запуск с телефона (через GitHub → Cloudflare)
 
-Подходит, если нужен **100% хостинг внутри Cloudflare** без отдельного VPS. Требуется тариф **Workers Paid ($5/мес)** и установленный **Docker** на компьютере для деплоя. Все файлы (`Dockerfile`, `wrangler.jsonc`, `worker/src/index.ts`) уже подготовлены в репозитории!
+### Шаг 1. Подключи репозиторий в Cloudflare Dashboard
+1. Открой [dash.cloudflare.com](https://dash.cloudflare.com/) → **Workers & Pages** → **Create** → **Import a repository** (или открой уже созданный воркер `emoji-bot`).
+2. Выбери репозиторий `kazumaiq/emoji-bot`, ветку `main`.
+3. В **Settings → Builds** проверь команды:
+   - **Build command:** можно оставить пустым (или `npm run typecheck`)
+   - **Deploy command:** `npx wrangler deploy`
+4. Нажми **Save and Deploy** и дождись зелёного статуса сборки (**Success**).
 
-### Шаг 1. Подготовь инструменты на своём ПК
-- Установи [Node.js 20+](https://nodejs.org/) и [Docker Desktop](https://www.docker.com/products/docker-desktop/) (запусти Docker).
-- Клонируй репозиторий и установи `wrangler`:
-  ```bash
-  git clone https://github.com/kazumaiq/emoji-bot.git
-  cd emoji-bot
-  npm install
-  ```
+### Шаг 2. Добавь `BOT_TOKEN` в Variables and Secrets
+1. Внутри воркера `emoji-bot` перейди в **Settings → Variables and Secrets** *(именно сюда, НЕ в Build variables!)*.
+2. Нажми **Add**:
+   - **Type:** `Secret` (или `Text`)
+   - **Variable name:** `BOT_TOKEN`
+   - **Value:** твой токен от `@BotFather`
+3. *(Необязательно)* Можно добавить `WEBHOOK_SECRET` — любую случайную строку из букв и цифр (например `emoji_s3cr3t_94821`), чтобы защитить webhook.
+4. Нажми **Deploy / Save**.
 
-### Шаг 2. Авторизуйся в Cloudflare
-```bash
-npx wrangler login
-```
-
-### Шаг 3. Задеплой Worker + Docker-контейнер
-```bash
-npx wrangler deploy
-```
-Wrangler автоматически соберёт `Dockerfile` (с уже сгенерированными анимированными MP4-баннерами), загрузит образ в Cloudflare Registry и выдаст публичный URL вида:
+### Шаг 3. Один раз открой адрес воркера в браузере
+Открой свой URL воркера в браузере на телефоне:
 ```text
-https://emoji-bot.<твой-субдомен>.workers.dev
+https://emoji-bot.<твой-субдомен>.workers.dev/
 ```
+При открытии этой страницы воркер **сам зарегистрирует Telegram Webhook и меню команд**, а на экране появится зелёная карточка **«● Бот активен (Workers Free)»** с кнопкой **«Открыть @твой_бот в Telegram»**!
 
-### Шаг 4. Добавь секреты (`BOT_TOKEN` и `WEBHOOK_SECRET`)
-```bash
-npx wrangler secret put BOT_TOKEN
-# вставь токен от @BotFather
-
-npx wrangler secret put WEBHOOK_SECRET
-# придумай любую случайную строку, например: s3cr3t_emoji_94821
-```
-
-### Шаг 5. Прогрей контейнер и активируй Telegram Webhook
-1. Подожди 1–2 минуты после первого деплоя, пока Cloudflare развернёт образ.
-2. Открой в браузере (или через `curl`) URL своего воркера:
-   ```bash
-   curl https://emoji-bot.<твой-субдомен>.workers.dev/health
-   ```
-   При первом запросе контейнер запустится, сам зарегистрирует Telegram Webhook (`setWebhook`) и вернёт:
-   ```json
-   {"status": "ok", "brand": "EmojiStudio"}
-   ```
-3. Открой своего бота в Telegram и нажми `/start`!
-
-### Проверка логов и статуса
-```bash
-npx wrangler containers list
-npx wrangler tail
-```
-
-> **Нюанс Cloudflare Containers:** контейнер засыпает через 10 минут простоя (`INACTIVITY_TIMEOUT_MS`), а его локальный диск эфемерен (статистика SQLite сбросится при холодном перезапуске, хотя все созданные паки в Telegram сохранятся навсегда). Для полностью вечной SQLite-базы и 0 мс отклика смотри **Способ 2**.
+*(Для JSON-проверки также доступен `/health`, а для принудительной перерегистрации вебхука — `/setup`.)*
 
 ---
 
-## Способ 2: Docker + Cloudflare Tunnel (бесплатно на Cloudflare Zero Trust)
+## Альтернатива: локальный запуск Python-версии (VPS / ПК)
 
-Если у тебя есть любой недорогой VPS / домашний ПК / Raspberry Pi, можно запустить бота 24/7 с постоянным диском SQLite и пробросить защищённый HTTPS-вебхук через **Cloudflare Tunnel** (бесплатный тариф Cloudflare):
+Python-версия бота (`bot/`) сохранена в репозитории для запуска локально или на VPS через polling:
 
-1. Создай `.env` из `.env.example` и укажи `BOT_TOKEN` (и `WEBHOOK_URL=https://bot.yourdomain.com`, `WEBHOOK_SECRET=...`, если хочешь режим webhook вместо polling).
-2. Запусти контейнер с постоянным томом `data`:
-   ```bash
-   docker build -t emoji-bot .
-   docker run -d --name emoji-bot --restart unless-stopped \
-     --env-file .env \
-     -v "$(pwd)/data:/app/data" \
-     -p 8080:8080 \
-     emoji-bot
-   ```
-3. В панели **Cloudflare Zero Trust → Networks → Tunnels** создай туннель, установи `cloudflared` и укажи Public Hostname `https://bot.yourdomain.com` → `http://localhost:8080`.
-
-*(В режиме polling `WEBHOOK_URL` можно вообще оставить пустым — тогда даже туннель и домен не нужны!)*
+```bash
+pip install -r requirements.txt
+cp .env.example .env
+# укажи BOT_TOKEN в .env
+python3 -m bot.main
+```

@@ -1,0 +1,436 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import mozjpegDecFactory from "@jsquash/jpeg/codec/dec/mozjpeg_dec.js";
+import webpDecFactory from "@jsquash/webp/codec/dec/webp_dec.js";
+import webpEncFactory from "@jsquash/webp/codec/enc/webp_enc.js";
+
+import { E, getEffectId, nextEffectKey } from "../src/emojis.ts";
+import {
+  CUSTOM_EMOJI_SIZE,
+  STICKER_MAX_SIDE,
+  decodeImage,
+  inspectImageHeader,
+  makeCustomEmoji,
+  makeSticker,
+  parseGridText,
+  preparePuzzleCanvas,
+  recommendGrid,
+  registerDefaultCodecs,
+  renderPuzzlePreview,
+  slicePuzzleTile,
+  smearTransparentEdges,
+} from "../src/image_engine.ts";
+import { generatePackShortName } from "../src/jobs.ts";
+import {
+  mainMenuKb,
+  puzzleConfigKb,
+  settingsKb,
+  stripKeyboardExtras,
+} from "../src/keyboards.ts";
+import { decodePng, encodePng, isPng } from "../src/png.ts";
+import {
+  buildPuzzleHtml,
+  escapeHtml,
+  mainMenuCaption,
+  renderProgressBar,
+} from "../src/texts.ts";
+import type { RgbaImage, UserProfile } from "../src/types.ts";
+
+// Polyfill ImageData for Emscripten embind in Node.js (exact same logic as worker/src/codecs.ts)
+if (typeof (globalThis as Record<string, unknown>).ImageData === "undefined") {
+  (globalThis as Record<string, unknown>).ImageData = class NodeImageData {
+    readonly data: Uint8ClampedArray;
+    readonly width: number;
+    readonly height: number;
+    constructor(data: Uint8ClampedArray, width: number, height?: number) {
+      this.data = data;
+      this.width = width;
+      this.height = height ?? Math.floor(data.length / (width * 4));
+    }
+  };
+}
+
+function loadWasmModule(relPath: string): WebAssembly.Module {
+  const bytes = fs.readFileSync(path.resolve(process.cwd(), relPath));
+  return new WebAssembly.Module(bytes);
+}
+
+async function initEmscripten<T>(
+  factory: (opts?: Record<string, unknown>) => Promise<T>,
+  wasmPath: string,
+): Promise<T> {
+  const mod = loadWasmModule(wasmPath);
+  return factory({
+    noInitialRun: true,
+    instantiateWasm: (
+      imports: WebAssembly.Imports,
+      cb: (inst: WebAssembly.Instance) => void,
+    ) => {
+      const inst = new WebAssembly.Instance(mod, imports);
+      cb(inst);
+      return inst.exports;
+    },
+  });
+}
+
+const jpegDecP = initEmscripten(
+  mozjpegDecFactory,
+  "node_modules/@jsquash/jpeg/codec/dec/mozjpeg_dec.wasm",
+);
+const webpDecP = initEmscripten(
+  webpDecFactory,
+  "node_modules/@jsquash/webp/codec/dec/webp_dec.wasm",
+);
+const webpEncP = initEmscripten(
+  webpEncFactory,
+  "node_modules/@jsquash/webp/codec/enc/webp_enc.wasm",
+);
+
+registerDefaultCodecs({
+  decodeJpeg: async (bytes) => {
+    const m = await jpegDecP;
+    const res = m.decode(bytes, false);
+    assert.ok(res && res.width > 0);
+    return { width: res.width, height: res.height, data: new Uint8ClampedArray(res.data) };
+  },
+  decodeWebp: async (bytes) => {
+    const m = await webpDecP;
+    const res = m.decode(bytes);
+    assert.ok(res && res.width > 0);
+    return { width: res.width, height: res.height, data: new Uint8ClampedArray(res.data) };
+  },
+  encodeWebp: async (img, opts = {}) => {
+    const m = await webpEncP;
+    const lossless = opts.lossless ? 1 : 0;
+    const res = m.encode(img.data, img.width, img.height, {
+      quality: opts.quality ?? (lossless ? 100 : 90),
+      target_size: 0,
+      target_PSNR: 0,
+      method: 4,
+      sns_strength: 50,
+      filter_strength: 60,
+      filter_sharpness: 0,
+      filter_type: 1,
+      partitions: 0,
+      segments: 4,
+      pass: 1,
+      show_compressed: 0,
+      preprocessing: 0,
+      autofilter: 0,
+      partition_limit: 0,
+      alpha_compression: 1,
+      alpha_filtering: 1,
+      alpha_quality: 100,
+      lossless,
+      exact: lossless,
+      image_hint: 0,
+      emulate_jpeg_size: 0,
+      thread_level: 0,
+      low_memory: 0,
+      near_lossless: 100,
+      use_delta_palette: 0,
+      use_sharp_yuv: 0,
+    });
+    assert.ok(res);
+    return new Uint8Array(res);
+  },
+});
+
+/** Generate real-world Pillow test images in PNG/JPEG/WebP formats for cross-verification. */
+function makePillowFixture(pyExpr: string): Uint8Array {
+  const b64 = execFileSync(
+    "python3",
+    [
+      "-c",
+      `import io, base64; from PIL import Image, ImageDraw; buf = io.BytesIO()\n${pyExpr}\nprint(base64.b64encode(buf.getvalue()).decode())`,
+    ],
+    { encoding: "utf8" },
+  ).trim();
+  return new Uint8Array(Buffer.from(b64, "base64"));
+}
+
+test("PNG codec round-trips RGBA, RGB, Palette+tRNS, Grayscale, Gray+Alpha, and Adam7", async () => {
+  const fixtures: Array<{ name: string; bytes: Uint8Array; expectAlpha: boolean }> = [
+    {
+      name: "RGBA transparent",
+      bytes: makePillowFixture(`
+img = Image.new("RGBA", (64, 48), (0, 0, 0, 0))
+ImageDraw.Draw(img).ellipse((8, 6, 56, 42), fill=(255, 80, 120, 255))
+img.save(buf, format="PNG")
+`),
+      expectAlpha: true,
+    },
+    {
+      name: "RGB opaque",
+      bytes: makePillowFixture(`
+img = Image.new("RGB", (50, 40), (30, 120, 220))
+img.save(buf, format="PNG")
+`),
+      expectAlpha: false,
+    },
+    {
+      name: "Indexed Palette with tRNS transparency",
+      bytes: makePillowFixture(`
+img = Image.new("RGBA", (40, 40), (0, 0, 0, 0))
+ImageDraw.Draw(img).rectangle((10, 10, 30, 30), fill=(10, 200, 90, 255))
+img = img.quantize(colors=16)
+img.save(buf, format="PNG")
+`),
+      expectAlpha: true,
+    },
+    {
+      name: "Grayscale + Alpha",
+      bytes: makePillowFixture(`
+img = Image.new("LA", (32, 32), (200, 128))
+img.save(buf, format="PNG")
+`),
+      expectAlpha: true,
+    },
+    {
+      name: "Adam7 Interlaced RGBA",
+      bytes: makePillowFixture(`
+img = Image.new("RGBA", (37, 29), (12, 34, 56, 200))
+img.save(buf, format="PNG", interlace=1)
+`),
+      expectAlpha: true,
+    },
+  ];
+
+  for (const fx of fixtures) {
+    assert.equal(isPng(fx.bytes), true, fx.name);
+    const { image, info } = await decodeImage(fx.bytes);
+    assert.ok(image.width > 0 && image.height > 0, fx.name);
+    assert.equal(info.hasAlpha, fx.expectAlpha, fx.name);
+
+    // Re-encode with our native CompressionStream PNG encoder and verify exact pixel equality
+    const encoded = await encodePng(image);
+    assert.equal(isPng(encoded), true, fx.name);
+    const redecoded = await decodePng(encoded);
+    assert.equal(redecoded.width, image.width);
+    assert.equal(redecoded.height, image.height);
+    assert.deepEqual(redecoded.data, image.data, `lossless round-trip failed for ${fx.name}`);
+  }
+});
+
+test("WASM MozJPEG & libwebp decode/encode + header inspection", async () => {
+  const jpg = makePillowFixture(`
+img = Image.new("RGB", (320, 200), (40, 90, 180))
+ImageDraw.Draw(img).rectangle((40, 40, 280, 160), fill=(250, 160, 40))
+img.save(buf, format="JPEG", quality=92)
+`);
+  const hdrJpg = inspectImageHeader(jpg);
+  assert.deepEqual(hdrJpg, { width: 320, height: 200, hasAlpha: false, sourceFormat: "JPEG" });
+
+  const decJpg = await decodeImage(jpg);
+  assert.equal(decJpg.info.width, 320);
+  assert.equal(decJpg.info.height, 200);
+  assert.equal(decJpg.info.sourceFormat, "JPEG");
+
+  const webp = makePillowFixture(`
+img = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+ImageDraw.Draw(img).ellipse((20, 20, 236, 236), fill=(120, 220, 255, 255))
+img.save(buf, format="WEBP", lossless=True)
+`);
+  const hdrWebp = inspectImageHeader(webp);
+  assert.equal(hdrWebp?.width, 256);
+  assert.equal(hdrWebp?.height, 256);
+  assert.equal(hdrWebp?.sourceFormat, "WEBP");
+
+  const decWebp = await decodeImage(webp);
+  assert.equal(decWebp.info.width, 256);
+  assert.equal(decWebp.info.hasAlpha, true);
+});
+
+test("makeCustomEmoji produces strict 100x100 PNG with preserved alpha & smeared edges", async () => {
+  const png = makePillowFixture(`
+img = Image.new("RGBA", (400, 200), (0, 0, 0, 0))
+ImageDraw.Draw(img).rounded_rectangle((40, 20, 360, 180), radius=30, fill=(255, 50, 100, 255))
+img.save(buf, format="PNG")
+`);
+  const fitEmoji = await makeCustomEmoji(png, { fitMode: "fit", sharpen: true });
+  assert.equal(fitEmoji.width, CUSTOM_EMOJI_SIZE);
+  assert.equal(fitEmoji.height, CUSTOM_EMOJI_SIZE);
+  assert.ok(fitEmoji.data.byteLength <= 500 * 1024);
+
+  const decoded = await decodePng(fitEmoji.data);
+  assert.equal(decoded.width, 100);
+  assert.equal(decoded.height, 100);
+  // Top-left corner must remain transparent (alpha=0) in fit mode
+  assert.equal(decoded.data[3], 0);
+  // Center must be opaque red-pink
+  const mid = (50 * 100 + 50) * 4;
+  assert.equal(decoded.data[mid + 3], 255);
+  assert.ok(decoded.data[mid] > 200);
+
+  const coverEmoji = await makeCustomEmoji(png, { fitMode: "cover", sharpen: false });
+  assert.equal(coverEmoji.width, 100);
+  assert.equal(coverEmoji.height, 100);
+});
+
+test("makeSticker produces 512px longest side with outline, rounded corners, shadow & square fit", async () => {
+  const png = makePillowFixture(`
+img = Image.new("RGBA", (600, 300), (0, 0, 0, 0))
+ImageDraw.Draw(img).ellipse((40, 20, 560, 280), fill=(90, 200, 255, 255))
+img.save(buf, format="PNG")
+`);
+  const basic = await makeSticker(png, { outlinePx: 0, roundedCorners: false, shadow: false });
+  assert.equal(Math.max(basic.width, basic.height), STICKER_MAX_SIDE);
+  assert.ok(basic.width <= 512 && basic.height <= 512);
+  assert.ok(basic.data.byteLength <= 500 * 1024);
+
+  const styled = await makeSticker(png, {
+    outlinePx: 10,
+    roundedCorners: true,
+    shadow: true,
+    squareFit: true,
+  });
+  assert.equal(styled.width, 512);
+  assert.equal(styled.height, 512);
+  assert.ok(styled.data.byteLength <= 500 * 1024);
+});
+
+test("Puzzle slicing (seamless 0px & text_safe 3px) + live preview rendering", async () => {
+  const jpg = makePillowFixture(`
+img = Image.new("RGB", (800, 600), (20, 30, 50))
+ImageDraw.Draw(img).ellipse((100, 80, 700, 520), fill=(240, 120, 60))
+img.save(buf, format="JPEG", quality=90)
+`);
+
+  const t0 = performance.now();
+  const canvas = await preparePuzzleCanvas(jpg, 4, 3, {
+    fitMode: "cover",
+    seamMode: "seamless",
+    sharpen: true,
+  });
+  assert.equal(canvas.width, 400);
+  assert.equal(canvas.height, 300);
+
+  for (let i = 0; i < 12; i++) {
+    const tile = await slicePuzzleTile(canvas, 4, 3, i, "seamless");
+    assert.equal(tile.width, 100);
+    assert.equal(tile.height, 100);
+    assert.equal(isPng(tile.data), true);
+  }
+  const elapsed = performance.now() - t0;
+  console.log(`4x3 seamless puzzle (decode+resize+sharpen+12 tiles PNG): ${elapsed.toFixed(1)} ms`);
+
+  // Text-safe 3px mode
+  const canvasTs = await preparePuzzleCanvas(jpg, 3, 2, {
+    fitMode: "fit",
+    seamMode: "text_safe",
+    sharpen: false,
+  });
+  assert.equal(canvasTs.width, 3 * 94);
+  assert.equal(canvasTs.height, 2 * 94);
+  const tsTile = await slicePuzzleTile(canvasTs, 3, 2, 0, "text_safe");
+  const decTile = await decodePng(tsTile.data);
+  assert.equal(decTile.width, 100);
+  assert.equal(decTile.height, 100);
+  // Outer 3px padding must be transparent (alpha=0)
+  assert.equal(decTile.data[3], 0);
+
+  // Preview rendering
+  const preview = await renderPuzzlePreview(jpg, 4, 3, { fitMode: "fit" });
+  assert.equal(isPng(preview), true);
+  const decPrev = await decodePng(preview);
+  assert.ok(decPrev.width > 0 && decPrev.height > 0);
+});
+
+test("Edge-smearing propagates RGB to transparent neighbors without changing alpha", () => {
+  const img: RgbaImage = {
+    width: 4,
+    height: 4,
+    data: new Uint8ClampedArray(4 * 4 * 4),
+  };
+  // Single opaque pixel at (2, 2) = pure green
+  const c = (2 * 4 + 2) * 4;
+  img.data[c] = 10;
+  img.data[c + 1] = 240;
+  img.data[c + 2] = 20;
+  img.data[c + 3] = 255;
+
+  const smeared = smearTransparentEdges(img, 2);
+  // Neighbor (1, 2) must keep alpha=0 but inherit green RGB
+  const n = (2 * 4 + 1) * 4;
+  assert.equal(smeared.data[n + 3], 0);
+  assert.equal(smeared.data[n], 10);
+  assert.equal(smeared.data[n + 1], 240);
+  assert.equal(smeared.data[n + 2], 20);
+});
+
+test("Grid helpers, pack short_name, keyboards fallback, and HTML formatting", () => {
+  assert.deepEqual(recommendGrid(1000, 1000), [4, 4]);
+  const [wc, wr] = recommendGrid(1600, 900);
+  assert.ok(wc > wr);
+
+  assert.deepEqual(parseGridText("5x3"), { grid: [5, 3], error: null });
+  assert.deepEqual(parseGridText("4×4"), { grid: [4, 4], error: null });
+  assert.ok(parseGridText("1x1").error);
+  assert.ok(parseGridText("12x12").error);
+  assert.ok(parseGridText("abc").error);
+
+  const sn = generatePackShortName("pzl", "MyEmojiStudioBot");
+  assert.ok(sn.length <= 64);
+  assert.ok(sn.endsWith("_by_myemojistudiobot"));
+  assert.match(sn, /^[a-z][a-z0-9_]+$/);
+
+  const html = buildPuzzleHtml(["1", "2", "3", "4", "5", "6"], 3, 2, "🧩");
+  assert.equal(html.split("\n").length, 2);
+  assert.ok(!html.includes("> <"));
+  assert.ok(html.includes('<tg-emoji emoji-id="6">🧩</tg-emoji>'));
+
+  // Non-Premium keyboard fallback strips icon_custom_emoji_id & style and keeps readable text
+  const stripped = stripKeyboardExtras(mainMenuKb());
+  for (const row of stripped.inline_keyboard) {
+    for (const button of row) {
+      assert.equal(button.icon_custom_emoji_id, undefined);
+      assert.equal(button.style, undefined);
+      assert.ok(button.text.length > 0);
+    }
+  }
+
+  // Verify puzzle config & settings keyboards build cleanly
+  const pkb = puzzleConfigKb({
+    cols: 4,
+    rows: 4,
+    recCols: 4,
+    recRows: 4,
+    fitMode: "fit",
+    seamMode: "seamless",
+    sharpen: true,
+  });
+  assert.ok(pkb.inline_keyboard.length >= 7);
+
+  const user: UserProfile = {
+    user_id: 1,
+    username: "tester",
+    first_name: "Test",
+    joined_at: "2026-12-10T10:00:00Z",
+    effect_key: "fire",
+    animations_enabled: true,
+    sharpen_enabled: true,
+    default_puzzle_fit: "fit",
+    default_puzzle_seam: "seamless",
+    default_emoji_fit: "fit",
+    sticker_outline: 0,
+    sticker_rounded: false,
+    sticker_shadow: false,
+    sticker_square: false,
+    puzzles_count: 4,
+    emojis_count: 58,
+    stickers_count: 12,
+  };
+  assert.ok(settingsKb(user).inline_keyboard.length === 4);
+  const cap = mainMenuCaption(user, "Emoji<Studio>");
+  assert.ok(cap.includes("Emoji&lt;Studio&gt;"));
+  assert.ok(cap.includes("10.12.2к26"));
+  assert.equal(renderProgressBar(5, 10, 10), "▰▰▰▰▰▱▱▱▱▱");
+  assert.ok(getEffectId("fire"));
+  assert.equal(nextEffectKey("fire"), "sparkles");
+  assert.ok(E.PUZZLE.html().includes(E.PUZZLE.id));
+  assert.equal(escapeHtml('a<b>&"c'), "a&lt;b&gt;&amp;&quot;c");
+});

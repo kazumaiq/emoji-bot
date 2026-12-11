@@ -1,0 +1,477 @@
+/** Telegram Bot API 9.4/9.5 keyboards with custom emoji icons, colors, and safe non-Premium fallback. */
+
+import { E, EFFECTS, fallbackForEmojiId, type PremiumEmoji } from "./emojis.ts";
+import {
+  packGridLabel,
+  packUrl,
+  type ButtonStyle,
+  type FitMode,
+  type InlineKeyboardButton,
+  type InlineKeyboardMarkup,
+  type PackRecord,
+  type SeamMode,
+  type UserProfile,
+} from "./types.ts";
+
+export function btn(
+  text: string,
+  opts: {
+    callbackData?: string;
+    url?: string;
+    icon?: PremiumEmoji;
+    style?: ButtonStyle;
+  } = {},
+): InlineKeyboardButton {
+  const button: InlineKeyboardButton = { text };
+  if (opts.callbackData !== undefined) button.callback_data = opts.callbackData;
+  if (opts.url !== undefined) button.url = opts.url;
+  if (opts.icon !== undefined) button.icon_custom_emoji_id = opts.icon.id;
+  if (opts.style !== undefined) button.style = opts.style;
+  return button;
+}
+
+/** Strip Bot API 9.4 icon_custom_emoji_id & style if Telegram rejects them (e.g. non-Premium owner). */
+export function stripKeyboardExtras(markup: InlineKeyboardMarkup): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: markup.inline_keyboard.map((row) =>
+      row.map((button) => {
+        const prefix = fallbackForEmojiId(button.icon_custom_emoji_id);
+        const text = prefix ? `${prefix} ${button.text}` : button.text;
+        const clean: InlineKeyboardButton = { text };
+        if (button.callback_data !== undefined) clean.callback_data = button.callback_data;
+        if (button.url !== undefined) clean.url = button.url;
+        return clean;
+      }),
+    ),
+  };
+}
+
+export function mainMenuKb(): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [btn("Сделать пазл", { callbackData: "mode:puzzle", icon: E.PUZZLE, style: "primary" })],
+      [
+        btn("Премиум эмодзи", { callbackData: "mode:emoji", icon: E.SMILE_SPARKLE }),
+        btn("Стикерпак", { callbackData: "mode:sticker", icon: E.STICKER }),
+      ],
+      [btn("Мои паки и пазлы", { callbackData: "packs:all:0", icon: E.CARDS_STACK })],
+      [
+        btn("Настройки", { callbackData: "nav:settings", icon: E.SETTINGS }),
+        btn("Информация", { callbackData: "nav:info", icon: E.INFO }),
+      ],
+    ],
+  };
+}
+
+export function backToMenuKb(): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [[btn("В меню", { callbackData: "nav:home", icon: E.BACK })]],
+  };
+}
+
+export function quickImageKb(): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [btn("Бесшовный пазл", { callbackData: "quick:puzzle", icon: E.PUZZLE, style: "primary" })],
+      [
+        btn("Премиум эмодзи", { callbackData: "quick:emoji", icon: E.SMILE_SPARKLE }),
+        btn("В стикерпак", { callbackData: "quick:sticker", icon: E.STICKER }),
+      ],
+      [btn("Отмена", { callbackData: "nav:home", icon: E.CROSS, style: "danger" })],
+    ],
+  };
+}
+
+export function puzzleConfigKb(params: {
+  cols: number;
+  rows: number;
+  recCols: number;
+  recRows: number;
+  fitMode: FitMode;
+  seamMode: SeamMode;
+  sharpen: boolean;
+}): InlineKeyboardMarkup {
+  const { cols, rows, recCols, recRows, fitMode, seamMode, sharpen } = params;
+  const presetBtn = (c: number, r: number, label?: string): InlineKeyboardButton => {
+    const active = cols === c && rows === r;
+    return btn(label ?? `${c}×${r}`, {
+      callbackData: `pzl:grid:${c}:${r}`,
+      icon: active ? E.CHECK : E.GRID,
+      style: active ? "primary" : undefined,
+    });
+  };
+
+  const autoActive = cols === recCols && rows === recRows;
+  const fitTxt = fitMode === "fit" ? "Пропорции: Fit" : "Заполнить: Crop";
+  const seamTxt = seamMode === "seamless" ? "Швы: 0px" : "Швы: Текст 3px";
+  const sharpTxt = sharpen ? "Чёткость: Вкл" : "Чёткость: Выкл";
+
+  return {
+    inline_keyboard: [
+      [
+        btn(`Собрать пазл ${cols}×${rows} (${cols * rows})`, {
+          callbackData: "pzl:build",
+          icon: E.BOLT,
+          style: "success",
+        }),
+      ],
+      [
+        btn(`Авто ${recCols}×${recRows}`, {
+          callbackData: `pzl:grid:${recCols}:${recRows}`,
+          icon: E.QUALITY_AUTO,
+          style: autoActive ? "primary" : undefined,
+        }),
+        btn("Свой размер", { callbackData: "pzl:custom", icon: E.KEYBOARD }),
+      ],
+      [presetBtn(2, 2), presetBtn(3, 3), presetBtn(4, 4), presetBtn(5, 5)],
+      [presetBtn(3, 4), presetBtn(4, 3), presetBtn(3, 6), presetBtn(6, 3)],
+      [presetBtn(4, 5), presetBtn(5, 3), presetBtn(6, 4), presetBtn(6, 6)],
+      [
+        btn(fitTxt, { callbackData: "pzl:toggle:fit", icon: E.CROP }),
+        btn(seamTxt, { callbackData: "pzl:toggle:seam", icon: E.SHAPES }),
+      ],
+      [
+        btn(sharpTxt, { callbackData: "pzl:toggle:sharpen", icon: E.BRIGHTNESS }),
+        btn("Название", { callbackData: "pzl:title", icon: E.PENCIL }),
+      ],
+      [
+        btn("Другое фото", { callbackData: "mode:puzzle", icon: E.ADD_PHOTO }),
+        btn("В меню", { callbackData: "nav:home", icon: E.BACK }),
+      ],
+    ],
+  };
+}
+
+export function puzzleDoneKb(pack: PackRecord): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        btn(`Добавить пак (${pack.items_count})`, {
+          url: packUrl(pack),
+          icon: E.ADD_MORE,
+          style: "primary",
+        }),
+      ],
+      [
+        btn("Другая сетка", { callbackData: "pzl:reslice", icon: E.REPEAT }),
+        btn("HTML-код", { callbackData: `pack:code:${pack.id}`, icon: E.CODE }),
+      ],
+      [
+        btn("Удалить пак", { callbackData: `pack:delask:${pack.id}`, icon: E.TRASH, style: "danger" }),
+        btn("В меню", { callbackData: "nav:home", icon: E.HOME }),
+      ],
+    ],
+  };
+}
+
+export function packChooserKb(mode: "emoji" | "sticker", packs: PackRecord[]): InlineKeyboardMarkup {
+  const prefix = mode === "emoji" ? "emj" : "stk";
+  const createLabel = mode === "emoji" ? "Создать новый эмодзи-пак" : "Создать новый стикерпак";
+  const rows: InlineKeyboardButton[][] = [
+    [btn(createLabel, { callbackData: `${prefix}:new`, icon: E.FOLDER_NEW, style: "primary" })],
+  ];
+  for (const p of packs.slice(0, 8)) {
+    const shortTitle = p.title.length <= 26 ? p.title : `${p.title.slice(0, 25)}…`;
+    rows.push([
+      btn(`${shortTitle} (${p.items_count})`, {
+        callbackData: `${prefix}:use:${p.id}`,
+        icon: mode === "emoji" ? E.SMILE_SPARKLE : E.STICKER,
+      }),
+    ]);
+  }
+  rows.push([btn("В меню", { callbackData: "nav:home", icon: E.BACK })]);
+  return { inline_keyboard: rows };
+}
+
+export function emojiStudioKb(params: {
+  queuedCount: number;
+  fitMode: FitMode;
+  needsRepainting: boolean;
+  sharpen: boolean;
+  isExistingPack: boolean;
+}): InlineKeyboardMarkup {
+  const rows: InlineKeyboardButton[][] = [];
+  if (params.queuedCount > 0) {
+    rows.push([
+      btn(`Опубликовать (${params.queuedCount})`, {
+        callbackData: "emj:publish",
+        icon: E.CHECK,
+        style: "success",
+      }),
+    ]);
+  }
+
+  rows.push([
+    btn(params.fitMode === "fit" ? "Вписать: Fit" : "Заполнить: Crop", {
+      callbackData: "emj:toggle:fit",
+      icon: E.CROP,
+    }),
+    btn(params.sharpen ? "Чёткость: Вкл" : "Чёткость: Выкл", {
+      callbackData: "emj:toggle:sharpen",
+      icon: E.BRIGHTNESS,
+    }),
+  ]);
+
+  const extraRow: InlineKeyboardButton[] = [];
+  if (!params.isExistingPack) {
+    extraRow.push(
+      btn(params.needsRepainting ? "Адаптивный: Вкл" : "Адаптивный: Выкл", {
+        callbackData: "emj:toggle:repaint",
+        icon: E.PIPETTE,
+      }),
+    );
+    extraRow.push(btn("Название", { callbackData: "emj:title", icon: E.PENCIL }));
+  }
+  extraRow.push(btn("Тег-эмодзи", { callbackData: "emj:tag", icon: E.EDIT_EMOJI }));
+
+  if (extraRow.length === 3) {
+    rows.push(extraRow.slice(0, 2));
+    rows.push([extraRow[2]]);
+  } else {
+    rows.push(extraRow);
+  }
+
+  const footer: InlineKeyboardButton[] = [];
+  if (params.queuedCount > 0) {
+    footer.push(btn("Очистить", { callbackData: "emj:clear", icon: E.TRASH, style: "danger" }));
+  }
+  footer.push(btn("В меню", { callbackData: "nav:home", icon: E.BACK }));
+  rows.push(footer);
+  return { inline_keyboard: rows };
+}
+
+export function emojiDoneKb(pack: PackRecord): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [btn("Открыть эмодзи-пак", { url: packUrl(pack), icon: E.LINK_SPARKLE, style: "primary" })],
+      [
+        btn("Добавить ещё", { callbackData: `emj:use:${pack.id}`, icon: E.ADD_MORE, style: "success" }),
+        btn("Мои паки", { callbackData: "packs:emoji:0", icon: E.CARDS_STACK }),
+      ],
+      [btn("В меню", { callbackData: "nav:home", icon: E.HOME })],
+    ],
+  };
+}
+
+export function stickerStudioKb(params: {
+  queuedCount: number;
+  outlinePx: number;
+  rounded: boolean;
+  shadow: boolean;
+  squareFit: boolean;
+  isExistingPack: boolean;
+}): InlineKeyboardMarkup {
+  const rows: InlineKeyboardButton[][] = [];
+  if (params.queuedCount > 0) {
+    rows.push([
+      btn(`Опубликовать (${params.queuedCount})`, {
+        callbackData: "stk:publish",
+        icon: E.CHECK,
+        style: "success",
+      }),
+    ]);
+  }
+
+  const outlineLbl = params.outlinePx === 0 ? "Обводка: Выкл" : `Обводка: ${params.outlinePx}px`;
+  rows.push([
+    btn(outlineLbl, { callbackData: "stk:toggle:outline", icon: E.PEN }),
+    btn(params.rounded ? "Скругление: Вкл" : "Скругление: Выкл", {
+      callbackData: "stk:toggle:rounded",
+      icon: E.SQUARE,
+    }),
+  ]);
+  rows.push([
+    btn(params.shadow ? "Тень: Вкл" : "Тень: Выкл", {
+      callbackData: "stk:toggle:shadow",
+      icon: E.DROP,
+    }),
+    btn(params.squareFit ? "Квадрат 512" : "Пропорции 512", {
+      callbackData: "stk:toggle:square",
+      icon: E.FULLSCREEN,
+    }),
+  ]);
+
+  const metaRow: InlineKeyboardButton[] = [];
+  if (!params.isExistingPack) {
+    metaRow.push(btn("Название", { callbackData: "stk:title", icon: E.PENCIL }));
+  }
+  metaRow.push(btn("Тег-эмодзи", { callbackData: "stk:tag", icon: E.EDIT_EMOJI }));
+  rows.push(metaRow);
+
+  const footer: InlineKeyboardButton[] = [];
+  if (params.queuedCount > 0) {
+    footer.push(btn("Очистить", { callbackData: "stk:clear", icon: E.TRASH, style: "danger" }));
+  }
+  footer.push(btn("В меню", { callbackData: "nav:home", icon: E.BACK }));
+  rows.push(footer);
+  return { inline_keyboard: rows };
+}
+
+export function stickerDoneKb(pack: PackRecord): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [btn("Открыть стикерпак", { url: packUrl(pack), icon: E.LINK_SPARKLE, style: "primary" })],
+      [
+        btn("Добавить ещё", { callbackData: `stk:use:${pack.id}`, icon: E.ADD_MORE, style: "success" }),
+        btn("Мои паки", { callbackData: "packs:sticker:0", icon: E.CARDS_STACK }),
+      ],
+      [btn("В меню", { callbackData: "nav:home", icon: E.HOME })],
+    ],
+  };
+}
+
+export function packsListKb(
+  packs: PackRecord[],
+  filterType: string,
+  page: number,
+  totalPages: number,
+): InlineKeyboardMarkup {
+  const rows: InlineKeyboardButton[][] = [
+    [
+      btn("Все", {
+        callbackData: "packs:all:0",
+        icon: E.LIST,
+        style: filterType === "all" ? "primary" : undefined,
+      }),
+      btn("Пазлы", {
+        callbackData: "packs:puzzle:0",
+        icon: E.PUZZLE,
+        style: filterType === "puzzle" ? "primary" : undefined,
+      }),
+    ],
+    [
+      btn("Эмодзи", {
+        callbackData: "packs:emoji:0",
+        icon: E.SMILE_SPARKLE,
+        style: filterType === "emoji" ? "primary" : undefined,
+      }),
+      btn("Стикеры", {
+        callbackData: "packs:sticker:0",
+        icon: E.STICKER,
+        style: filterType === "sticker" ? "primary" : undefined,
+      }),
+    ],
+  ];
+
+  for (const p of packs) {
+    const icon =
+      p.pack_type === "puzzle" ? E.PUZZLE : p.pack_type === "emoji" ? E.SMILE_SPARKLE : E.STICKER;
+    const gridLbl = packGridLabel(p);
+    const suffix = p.pack_type === "puzzle" && gridLbl ? ` · ${gridLbl}` : ` (${p.items_count})`;
+    const title = p.title.length <= 26 ? p.title : `${p.title.slice(0, 25)}…`;
+    rows.push([
+      btn(`${title}${suffix}`, {
+        callbackData: `pack:view:${p.id}:${filterType}:${page}`,
+        icon,
+      }),
+    ]);
+  }
+
+  if (totalPages > 1) {
+    const navRow: InlineKeyboardButton[] = [];
+    if (page > 0) {
+      navRow.push(btn("Назад", { callbackData: `packs:${filterType}:${page - 1}`, icon: E.BACK }));
+    }
+    if (page + 1 < totalPages) {
+      navRow.push(btn("Дальше", { callbackData: `packs:${filterType}:${page + 1}`, icon: E.SEND }));
+    }
+    if (navRow.length > 0) rows.push(navRow);
+  }
+
+  rows.push([btn("В меню", { callbackData: "nav:home", icon: E.HOME })]);
+  return { inline_keyboard: rows };
+}
+
+export function packDetailKb(
+  pack: PackRecord,
+  backFilter = "all",
+  backPage = 0,
+): InlineKeyboardMarkup {
+  const rows: InlineKeyboardButton[][] = [
+    [btn("Открыть в Telegram", { url: packUrl(pack), icon: E.TELEGRAM, style: "primary" })],
+  ];
+  if (pack.pack_type === "puzzle") {
+    rows.push([
+      btn("Отправить пазл в чат", {
+        callbackData: `pack:sendpuzzle:${pack.id}`,
+        icon: E.PUZZLE,
+        style: "success",
+      }),
+      btn("HTML-код", { callbackData: `pack:code:${pack.id}`, icon: E.CODE }),
+    ]);
+  } else if (pack.pack_type === "emoji") {
+    rows.push([
+      btn("Добавить эмодзи", {
+        callbackData: `emj:use:${pack.id}`,
+        icon: E.ADD_MORE,
+        style: "success",
+      }),
+    ]);
+  } else {
+    rows.push([
+      btn("Добавить стикеры", {
+        callbackData: `stk:use:${pack.id}`,
+        icon: E.ADD_MORE,
+        style: "success",
+      }),
+    ]);
+  }
+
+  rows.push([
+    btn("Переименовать", { callbackData: `pack:rename:${pack.id}`, icon: E.EDIT }),
+    btn("Удалить", { callbackData: `pack:delask:${pack.id}`, icon: E.TRASH, style: "danger" }),
+  ]);
+  rows.push([btn("К списку", { callbackData: `packs:${backFilter}:${backPage}`, icon: E.BACK })]);
+  return { inline_keyboard: rows };
+}
+
+export function packDeleteConfirmKb(packId: number): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        btn("Да, удалить навсегда", {
+          callbackData: `pack:delok:${packId}`,
+          icon: E.TRASH,
+          style: "danger",
+        }),
+        btn("Отмена", { callbackData: `pack:view:${packId}:all:0`, icon: E.BACK }),
+      ],
+    ],
+  };
+}
+
+export function settingsKb(user: UserProfile): InlineKeyboardMarkup {
+  const effect = EFFECTS[user.effect_key] ?? EFFECTS.fire;
+  return {
+    inline_keyboard: [
+      [
+        btn(`Эффект: ${effect.title}`, {
+          callbackData: "set:effect",
+          icon: E.BOLT,
+          style: "primary",
+        }),
+      ],
+      [
+        btn(user.animations_enabled ? "Анимации: Вкл" : "Анимации: Выкл", {
+          callbackData: "set:animations",
+          icon: E.SPARKLES,
+        }),
+        btn(user.sharpen_enabled ? "Чёткость HD: Вкл" : "Чёткость HD: Выкл", {
+          callbackData: "set:sharpen",
+          icon: E.QUALITY_HD,
+        }),
+      ],
+      [
+        btn(user.default_puzzle_fit === "fit" ? "Пазл: Fit" : "Пазл: Crop", {
+          callbackData: "set:pzl_fit",
+          icon: E.CROP,
+        }),
+        btn(user.default_puzzle_seam === "seamless" ? "Швы: 0px" : "Швы: 3px", {
+          callbackData: "set:pzl_seam",
+          icon: E.SHAPES,
+        }),
+      ],
+      [btn("В меню", { callbackData: "nav:home", icon: E.BACK })],
+    ],
+  };
+}

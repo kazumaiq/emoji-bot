@@ -1,106 +1,290 @@
-/**
- * Cloudflare Worker + Durable Object Container entrypoint for Telegram Emoji Studio Bot.
+/** Cloudflare Workers Free entrypoint + SQLite Durable Object for Telegram Emoji Studio Bot.
  *
- * Routes Telegram webhook POST requests into a single warm Python container instance
- * running `bot.main` in Webhook mode on port 8080.
+ * Runs 100% on the Cloudflare Workers Free plan (NO Containers, NO $5 Paid plan required):
+ * - SQLite-backed Durable Object (`EmojiBotContainer`) stores users, packs, FSM, queues & jobs.
+ * - Pre-rendered animated MP4 studio banners served from Cloudflare Workers Static Assets (`ASSETS`).
+ * - Batched Durable Object Alarms process puzzles/packs without hitting Free subrequest limits.
+ * - Opening `/` or `/health` or `/setup` from any phone browser auto-registers Telegram Webhook.
  */
 
 import { DurableObject } from "cloudflare:workers";
+import { BOT_COMMANDS, BotEngine } from "./bot_engine.ts";
+import { decodeJpegWasm, decodeWebpWasm, encodeWebpWasm } from "./codecs.ts";
+import { registerDefaultCodecs } from "./image_engine.ts";
+import { processNextJobStep } from "./jobs.ts";
+import { BannerNav } from "./media_nav.ts";
+import { BotStorage } from "./storage.ts";
+import { TelegramClient } from "./telegram.ts";
+import type { Env, TgUpdate } from "./types.ts";
 
-interface Env {
-  EMOJI_BOT_CONTAINER: DurableObjectNamespace<EmojiBotContainer>;
-  BOT_TOKEN: string;
-  WEBHOOK_SECRET?: string;
-  BRAND_NAME?: string;
-  WEBHOOK_PATH?: string;
+registerDefaultCodecs({
+  decodeJpeg: decodeJpegWasm,
+  decodeWebp: decodeWebpWasm,
+  encodeWebp: encodeWebpWasm,
+});
+
+function resolveBotToken(env: Env): string {
+  return (env.BOT_TOKEN || env.TELEGRAM_BOT_TOKEN || env.TOKEN || "").trim();
 }
 
-const PORT = 8080;
-const INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000; // Keep warm for 10 min after last Telegram update
+function normalizeWebhookPath(raw?: string): string {
+  const path = (raw || "/webhook").trim();
+  if (!path) return "/webhook";
+  return path.startsWith("/") ? path : `/${path}`;
+}
 
-export class EmojiBotContainer extends DurableObject<Env> {
-  private starting: Promise<void> | undefined;
-  private monitoring: Promise<void> | undefined;
+function renderStatusHtml(info: Record<string, unknown>, origin: string): string {
+  const ok = Boolean(info.ok);
+  const bot = typeof info.bot === "string" ? info.bot : null;
+  const err = typeof info.error === "string" ? info.error : null;
+  const hint = typeof info.hint === "string" ? info.hint : null;
+  const webhookUrl = typeof info.webhook_url === "string" ? info.webhook_url : "";
+  const pending = typeof info.pending_updates === "number" ? info.pending_updates : 0;
+  const lastErr = typeof info.last_webhook_error === "string" ? info.last_webhook_error : null;
 
-  constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, env);
-    const container = ctx.container;
-    if (container?.running) {
-      void ctx.blockConcurrencyWhile(() =>
-        container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS),
-      );
-      this.observeExit();
+  return `<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EmojiStudio Bot — Cloudflare Workers Free</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f131a; color: #eef2f8; display: grid; place-items: center; min-height: 100vh; padding: 16px; box-sizing: border-box; }
+    .card { width: 100%; max-width: 440px; background: #171d27; border: 1px solid #283345; border-radius: 18px; padding: 22px; box-shadow: 0 18px 50px rgba(0,0,0,.4); }
+    .badge { display: inline-block; padding: 5px 11px; border-radius: 999px; font-size: 13px; font-weight: 600; background: ${ok ? "#123828" : "#3f1a1f"}; color: ${ok ? "#4ee39c" : "#ff7b89"}; margin-bottom: 12px; }
+    h1 { margin: 0 0 8px; font-size: 21px; }
+    p { margin: 6px 0; color: #b5c1d4; font-size: 14px; line-height: 1.5; word-break: break-word; }
+    code { background: #0d1118; padding: 2px 6px; border-radius: 6px; font-size: 12px; color: #8ec5ff; }
+    .btn { display: block; text-align: center; text-decoration: none; margin-top: 14px; padding: 12px 16px; border-radius: 12px; font-weight: 600; font-size: 15px; }
+    .primary { background: #2d7ff9; color: #fff; }
+    .secondary { background: #232c3b; color: #dce6f5; }
+    .box { margin-top: 14px; padding: 12px; background: #10151f; border-radius: 12px; border: 1px solid #232d3d; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${ok ? "● Бот активен (Workers Free)" : "● Требуется настройка"}</div>
+    <h1>💎 EmojiStudio Bot</h1>
+    ${
+      ok
+        ? `<p>Бот <b>${bot ?? ""}</b> подключён через Cloudflare Workers Free + SQLite Durable Objects.</p>
+           <div class="box">
+             <p><b>Webhook:</b> <code>${webhookUrl}</code></p>
+             <p><b>Очередь Telegram:</b> ${pending}</p>
+             ${lastErr ? `<p><b>Последняя ошибка Telegram:</b> <code>${lastErr}</code></p>` : ""}
+           </div>
+           ${bot ? `<a class="btn primary" href="https://t.me/${bot.replace(/^@/, "")}">Открыть ${bot} в Telegram</a>` : ""}
+           <a class="btn secondary" href="${origin}/setup">Переподключить Webhook</a>`
+        : `<p><b>Ошибка:</b> ${err ?? "Неизвестная ошибка"}</p>
+           ${hint ? `<div class="box"><p>${hint}</p></div>` : ""}
+           <a class="btn secondary" href="${origin}/setup">Повторить проверку</a>`
     }
+  </div>
+</body>
+</html>`;
+}
+
+/** SQLite-backed Durable Object powering persistent state, image processing & Alarm batch jobs. */
+export class EmojiBotContainer extends DurableObject<Env> {
+  private storageRepo: BotStorage | null = null;
+  private tgClient: TelegramClient | null = null;
+  private botEngine: BotEngine | null = null;
+  private lastToken = "";
+
+  private ensureRuntime(): {
+    storage: BotStorage;
+    tg: TelegramClient;
+    engine: BotEngine;
+  } {
+    const token = resolveBotToken(this.env);
+    if (!token) {
+      throw new Error(
+        "BOT_TOKEN не задан в Variables and Secrets воркера!",
+      );
+    }
+
+    if (!this.storageRepo) {
+      const defaultEffects = (this.env.DEFAULT_EFFECTS_ENABLED ?? "true").toLowerCase() !== "false";
+      const defaultAnim = (this.env.DEFAULT_ANIMATIONS_ENABLED ?? "true").toLowerCase() !== "false";
+      this.storageRepo = new BotStorage(
+        this.ctx.storage.sql,
+        defaultEffects ? "fire" : "off",
+        defaultAnim,
+      );
+    }
+
+    if (!this.tgClient || this.lastToken !== token) {
+      this.tgClient = new TelegramClient(token);
+      this.lastToken = token;
+      const brand = (this.env.BRAND_NAME || "EmojiStudio").trim() || "EmojiStudio";
+      const nav = new BannerNav(this.tgClient, this.storageRepo, this.env.ASSETS, brand);
+      this.botEngine = new BotEngine(
+        this.tgClient,
+        this.storageRepo,
+        nav,
+        brand,
+        async () => {
+          const existing = await this.ctx.storage.getAlarm();
+          if (existing === null) {
+            await this.ctx.storage.setAlarm(Date.now() + 25);
+          }
+        },
+      );
+    }
+
+    return {
+      storage: this.storageRepo,
+      tg: this.tgClient,
+      engine: this.botEngine!,
+    };
+  }
+
+  private async ensureWebhookSetup(origin: string, force: boolean): Promise<Record<string, unknown>> {
+    const token = resolveBotToken(this.env);
+    const brand = (this.env.BRAND_NAME || "EmojiStudio").trim() || "EmojiStudio";
+
+    if (!token) {
+      return {
+        ok: false,
+        status: "missing_token",
+        mode: "cloudflare-workers-free",
+        brand,
+        error: "BOT_TOKEN не задан в переменных окружения воркера.",
+        hint: "Открой Cloudflare Dashboard → Workers & Pages → emoji-bot → Settings → Variables and Secrets → добавь Secret/Variable с именем BOT_TOKEN (токен от @BotFather) и нажми Deploy.",
+      };
+    }
+
+    const { storage, tg } = this.ensureRuntime();
+    const webhookPath = normalizeWebhookPath(this.env.WEBHOOK_PATH);
+    const fullUrl = `${origin.replace(/\/+$/, "")}${webhookPath}`;
+    const secret = (this.env.WEBHOOK_SECRET || "").trim() || undefined;
+    const setupSignature = `${fullUrl}|${secret ? "1" : "0"}|v2`;
+
+    const me = await tg.getMe();
+    const lastSig = storage.getMeta("webhook_sig");
+
+    let registeredNow = false;
+    if (force || lastSig !== setupSignature) {
+      await tg.setMyCommands(BOT_COMMANDS);
+      await tg.setWebhook(fullUrl, secret, ["message", "callback_query"]);
+      storage.setMeta("webhook_sig", setupSignature);
+      registeredNow = true;
+    }
+
+    const whInfo = await tg.getWebhookInfo();
+    // Double-check Telegram actually points to our URL (in case webhook was cleared externally)
+    if (!registeredNow && whInfo.url !== fullUrl) {
+      await tg.setMyCommands(BOT_COMMANDS);
+      await tg.setWebhook(fullUrl, secret, ["message", "callback_query"]);
+      storage.setMeta("webhook_sig", setupSignature);
+      registeredNow = true;
+    }
+
+    return {
+      ok: true,
+      status: "ok",
+      mode: "cloudflare-workers-free",
+      brand,
+      bot: me.username ? `@${me.username}` : String(me.id),
+      webhook_url: fullUrl,
+      webhook_registered: true,
+      registered_now: registeredNow,
+      pending_updates: whInfo.pending_update_count ?? 0,
+      last_webhook_error: whInfo.last_error_message ?? null,
+    };
   }
 
   async fetch(request: Request): Promise<Response> {
-    const publicOrigin = new URL(request.url).origin;
-    this.starting ??= this.startAndWaitForPort(publicOrigin).finally(() => {
-      this.starting = undefined;
-    });
-    await this.starting;
-
     const url = new URL(request.url);
-    url.protocol = "http:";
-    url.host = "container";
-    const forwarded = new Request(url, request);
-    forwarded.headers.delete("host");
-    return this.ctx.container!.getTcpPort(PORT).fetch(forwarded);
-  }
+    const webhookPath = normalizeWebhookPath(this.env.WEBHOOK_PATH);
 
-  private async startAndWaitForPort(publicOrigin: string): Promise<void> {
-    const container = this.ctx.container!;
-    if (!container.running) {
-      container.start({
-        image: container.images.base,
-        instance: "basic",
-        enableInternet: true,
-        env: {
-          BOT_TOKEN: this.env.BOT_TOKEN,
-          WEBHOOK_URL: publicOrigin,
-          WEBHOOK_PATH: this.env.WEBHOOK_PATH ?? "/webhook",
-          WEBHOOK_SECRET: this.env.WEBHOOK_SECRET ?? "",
-          BRAND_NAME: this.env.BRAND_NAME ?? "EmojiStudio",
-          PORT: String(PORT),
-        },
-      });
-    }
-    this.observeExit();
-    await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
-
-    const port = container.getTcpPort(PORT);
-    for (let attempt = 0; attempt < 100; attempt++) {
+    // Health & auto-setup routes (GET /, /health, /setup)
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/" || url.pathname === "/health" || url.pathname === "/setup")
+    ) {
+      const force = url.pathname === "/setup" || url.searchParams.get("force") === "1";
+      let payload: Record<string, unknown>;
       try {
-        const res = await port.fetch("http://container/health", {
-          signal: AbortSignal.timeout(1000),
-        });
-        await res.body?.cancel();
-        if (res.ok) return;
-      } catch {
-        // Container still starting up
+        payload = await this.ensureWebhookSetup(url.origin, force);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        payload = {
+          ok: false,
+          status: "error",
+          mode: "cloudflare-workers-free",
+          error: message,
+          hint: "Проверь корректность BOT_TOKEN (от @BotFather) в Settings → Variables and Secrets.",
+        };
       }
-      await scheduler.wait(200);
+
+      const accept = request.headers.get("accept") ?? "";
+      const wantsHtml =
+        url.pathname !== "/health" &&
+        url.searchParams.get("format") !== "json" &&
+        accept.includes("text/html");
+
+      if (wantsHtml) {
+        return new Response(renderStatusHtml(payload, url.origin), {
+          status: payload.ok ? 200 : 500,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      return Response.json(payload, { status: payload.ok ? 200 : 500 });
     }
-    throw new Error("EmojiBot container did not become ready on port 8080");
+
+    // Telegram Webhook POST
+    if (request.method === "POST" && url.pathname === webhookPath) {
+      const expectedSecret = (this.env.WEBHOOK_SECRET || "").trim();
+      if (expectedSecret) {
+        const provided = request.headers.get("x-telegram-bot-api-secret-token") ?? "";
+        if (provided !== expectedSecret) {
+          return new Response("Unauthorized", { status: 401 });
+        }
+      }
+
+      let update: TgUpdate;
+      try {
+        update = (await request.json()) as TgUpdate;
+      } catch {
+        return new Response("Invalid JSON", { status: 400 });
+      }
+
+      const { engine } = this.ensureRuntime();
+      await engine.handleUpdate(update);
+      return Response.json({ ok: true });
+    }
+
+    return new Response("Not Found", { status: 404 });
   }
 
-  private observeExit(): void {
-    if (this.monitoring) return;
-    this.monitoring = this.ctx
-      .container!.monitor()
-      .then(() => console.log("EmojiBot container stopped cleanly"))
-      .catch((err: unknown) => console.error("EmojiBot container exited with error:", err))
-      .finally(() => {
-        this.monitoring = undefined;
-      });
-    this.ctx.waitUntil(this.monitoring);
+  async alarm(): Promise<void> {
+    const { storage, tg } = this.ensureRuntime();
+    const hasMore = await processNextJobStep(tg, storage);
+    if (hasMore) {
+      await this.ctx.storage.setAlarm(Date.now() + 25);
+    }
   }
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    // Route all updates to a single named container instance so FSM & cache stay consistent
-    const stub = env.EMOJI_BOT_CONTAINER.getByName("primary");
+    const url = new URL(request.url);
+    const webhookPath = normalizeWebhookPath(env.WEBHOOK_PATH);
+
+    // Quick secret check at the edge before waking Durable Object on invalid webhook calls
+    if (request.method === "POST" && url.pathname === webhookPath) {
+      const expectedSecret = (env.WEBHOOK_SECRET || "").trim();
+      if (expectedSecret) {
+        const provided = request.headers.get("x-telegram-bot-api-secret-token") ?? "";
+        if (provided !== expectedSecret) {
+          return new Response("Unauthorized", { status: 401 });
+        }
+      }
+    }
+
+    const id = env.EMOJI_BOT_CONTAINER.idFromName("primary");
+    const stub = env.EMOJI_BOT_CONTAINER.get(id);
     return stub.fetch(request);
   },
 };

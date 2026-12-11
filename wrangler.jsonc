@@ -3,17 +3,13 @@
   "name": "emoji-bot",
   "main": "worker/src/index.ts",
   "compatibility_date": "2026-12-09",
-  "containers": [
-    {
-      "class_name": "EmojiBotContainer",
-      "scheduling_policy": "durable_object",
-      "images": {
-        "base": {
-          "dockerfile": "./Dockerfile"
-        }
-      }
-    }
-  ],
+  "observability": {
+    "enabled": true
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS"
+  },
   "durable_objects": {
     "bindings": [
       {

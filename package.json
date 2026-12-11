@@ -1,14 +1,21 @@
 {
   "name": "emoji-bot-cloudflare",
   "private": true,
+  "type": "module",
   "scripts": {
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
-    "tail": "wrangler tail"
+    "tail": "wrangler tail",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-transform-types --test worker/tests/*.test.ts"
+  },
+  "dependencies": {
+    "@jsquash/jpeg": "^1.6.0",
+    "@jsquash/webp": "^1.5.0"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20261201.0",
-    "typescript": "^5.7.0",
-    "wrangler": "^4.0.0"
+    "@cloudflare/workers-types": "^5.20261209.1",
+    "typescript": "^5.8.0",
+    "wrangler": "^4.173.1"
   }
 }
