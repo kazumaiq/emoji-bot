@@ -1,0 +1,35 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "emoji-bot",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2026-12-09",
+  "containers": [
+    {
+      "class_name": "EmojiBotContainer",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "base": {
+          "dockerfile": "./Dockerfile"
+        }
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "EMOJI_BOT_CONTAINER",
+        "class_name": "EmojiBotContainer"
+      }
+    ]
+  },
+  "exports": {
+    "EmojiBotContainer": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  },
+  "vars": {
+    "BRAND_NAME": "EmojiStudio",
+    "WEBHOOK_PATH": "/webhook"
+  }
+}
