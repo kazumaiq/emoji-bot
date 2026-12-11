@@ -172,9 +172,10 @@ export function packChooserKb(mode: "emoji" | "sticker", packs: PackRecord[]): I
     [btn(createLabel, { callbackData: `${prefix}:new`, icon: E.FOLDER_NEW, style: "primary" })],
   ];
   for (const p of packs.slice(0, 8)) {
-    const shortTitle = p.title.length <= 26 ? p.title : `${p.title.slice(0, 25)}…`;
+    const shortTitle = p.title.length <= 24 ? p.title : `${p.title.slice(0, 23)}…`;
+    const meta = p.needs_repainting ? `ч/б · ${p.items_count}` : `${p.items_count}`;
     rows.push([
-      btn(`${shortTitle} (${p.items_count})`, {
+      btn(`${shortTitle} (${meta})`, {
         callbackData: `${prefix}:use:${p.id}`,
         icon: mode === "emoji" ? E.SMILE_SPARKLE : E.STICKER,
       }),

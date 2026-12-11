@@ -214,7 +214,9 @@ export function emojiStudioCaption(params: {
     : "Оригинальный (полноцветный)";
   const sharpLabel = params.sharpen ? "Вкл (HD)" : "Выкл";
   const repaintRow = params.isExistingPack
-    ? ""
+    ? params.needsRepainting
+      ? `\n${E.WARNING.html()} <b>Монохром-пак:</b> Telegram перекрасит все новые эмодзи в нём в 1 цвет. Для цветных создай новый пак!`
+      : ""
     : `\n${E.PIPETTE.html()} Цвет: <b>${adaptLabel}</b>`;
 
   return (
@@ -244,13 +246,17 @@ export function emojiDoneCaption(
     .slice(0, 24)
     .map((eid) => `<tg-emoji emoji-id="${eid}">${fb}</tg-emoji>`)
     .join("");
+  const cacheHint = createdNew
+    ? ""
+    : `\n<i>${E.INFO.html()} Если пак уже установлен в Telegram, новые эмодзи появятся в списке через 1–2 мин (кеш Telegram) — либо удали и снова добавь пак по кнопке ниже.</i>`;
   return (
     `${E.CONFETTI.html()} <b>${action}</b>\n\n` +
     `<blockquote>` +
     `${E.SMILE_SPARKLE.html()} Пак: <b>${escapeHtml(pack.title)}</b>\n` +
     `${E.CARDS_STACK.html()} Всего в паке: <b>${pack.items_count}</b> / 200\n` +
     `${E.SPARKLES.html()} Новые: ${previewIcons}` +
-    `</blockquote>`
+    `</blockquote>` +
+    `${cacheHint}`
   );
 }
 
@@ -290,13 +296,17 @@ export function stickerDoneCaption(
   createdNew: boolean,
 ): string {
   const action = createdNew ? "Стикерпак создан!" : "Стикеры добавлены в пак!";
+  const cacheHint = createdNew
+    ? ""
+    : `\n<i>${E.INFO.html()} Если стикерпак уже установлен, Telegram обновит его через 1–2 мин (или удали и добавь пак заново).</i>`;
   return (
     `${E.CONFETTI.html()} <b>${action}</b>\n\n` +
     `<blockquote>` +
     `${E.STICKER.html()} Пак: <b>${escapeHtml(pack.title)}</b>\n` +
     `${E.QUALITY_FHD.html()} Добавлено: <b>+${addedCount}</b> (всего <b>${pack.items_count}</b> / 120)\n` +
     `${E.SHIELD_CHECK.html()} Исходное качество и прозрачность сохранены.` +
-    `</blockquote>`
+    `</blockquote>` +
+    `${cacheHint}`
   );
 }
 
@@ -346,11 +356,14 @@ export function packDetailCaption(pack: PackRecord): string {
   }
 
   const dateShort = pack.created_at.slice(0, 10);
+  const modeLine = pack.needs_repainting
+    ? `\n${E.PIPETTE.html()} Цвет: <b>Монохром-маска (ч/б)</b>`
+    : "";
   return (
     `${badge}\n\n` +
     `<blockquote>` +
     `${E.PENCIL.html()} Название: <b>${escapeHtml(pack.title)}</b>\n` +
-    `${E.CARDS_STACK.html()} Элементов: <b>${pack.items_count}</b> ${unit}\n` +
+    `${E.CARDS_STACK.html()} Элементов: <b>${pack.items_count}</b> ${unit}${modeLine}\n` +
     `${E.LINK.html()} Короткое имя: <code>${escapeHtml(pack.short_name)}</code>\n` +
     `${E.CALENDAR.html()} Создан: <b>${escapeHtml(dateShort)}</b>` +
     `</blockquote>`

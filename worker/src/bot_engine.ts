@@ -1620,10 +1620,12 @@ export class BotEngine {
 
     let resolvedPackId = targetPackId;
     let targetTitle: string | null = null;
+    let needsRepainting = false;
     if (resolvedPackId !== null) {
       const pack = this.storage.getPack(resolvedPackId, userId);
       if (pack) {
         targetTitle = pack.title;
+        needsRepainting = pack.needs_repainting;
       } else {
         resolvedPackId = null;
       }
@@ -1631,7 +1633,6 @@ export class BotEngine {
 
     const fitMode = user.default_emoji_fit;
     const sharpen = user.sharpen_enabled;
-    const needsRepainting = false;
     const fallbackEmoji = "✨";
 
     const caption = emojiStudioCaption({
