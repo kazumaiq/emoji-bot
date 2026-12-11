@@ -145,16 +145,27 @@ export function puzzleConfigCaption(params: {
   const { info, cols, rows, recommended, fitMode, seamMode, sharpen, customTitle } = params;
   const total = cols * rows;
   const fitLabel = fitMode === "fit" ? "Сохранить пропорции (без обрезки)" : "Заполнить сетку (Crop)";
-  const seamLabel = seamMode === "seamless" ? "Бесшовный (0px)" : "Для текста (анти-шов 3px)";
+  const seamLabel =
+    seamMode === "ios_fix"
+      ? "iPhone / iOS (без сдвига строк)"
+      : seamMode === "seamless"
+        ? "ПК / Android (классика 1:1)"
+        : "Для текста (отступ 3px)";
   const sharpLabel = sharpen ? "Вкл (HD-чёткость)" : "Выкл (как есть)";
   const recTxt = `${recommended[0]}×${recommended[1]}`;
   const titleRow = customTitle
     ? `\n${E.PENCIL.html()} Название: <b>${escapeHtml(customTitle)}</b>`
     : "";
-  const warn =
-    cols > 8
-      ? `\n\n${E.WARNING.html()} <i>При ширине ${cols} на узких экранах смартфонов строка может переноситься. Оптимально до 6–8 в ширину.</i>`
-      : "";
+  const imgRatio = info.width / Math.max(1, info.height);
+  const gridRatio = cols / Math.max(1, rows);
+  const ratioMismatch = Math.max(imgRatio / gridRatio, gridRatio / imgRatio);
+
+  let warn = "";
+  if (cols > 8) {
+    warn = `\n\n${E.WARNING.html()} <i>При ширине ${cols} на узких экранах смартфонов строка может переноситься. Оптимально до 4–6 в ширину.</i>`;
+  } else if (fitMode === "fit" && ratioMismatch > 1.4 && (cols !== recommended[0] || rows !== recommended[1])) {
+    warn = `\n\n${E.IDEA.html()} <i>Сетка ${cols}×${rows} заметно отличается от формы картинки — для идеального заполнения выбери <b>Авто ${recTxt}</b> или переключи на <b>Crop</b>.</i>`;
+  }
 
   return (
     `${E.PUZZLE.html()} <b>Настройка бесшовного пазла</b>\n\n` +
@@ -167,7 +178,7 @@ export function puzzleConfigCaption(params: {
     `${titleRow}` +
     `</blockquote>` +
     `${warn}\n` +
-    `${E.TOGGLES.html()} Выбери шаблон, введи свой размер (<code>3x3</code>, <code>4x4</code>…) или жми <b>Собрать пазл</b>.`
+    `${E.TOGGLES.html()} Выбери шаблон, введи свой размер (<code>4x2</code>, <code>3x3</code>…) или жми <b>Собрать пазл</b>.`
   );
 }
 
@@ -373,7 +384,12 @@ export function packDetailCaption(pack: PackRecord): string {
 export function settingsCaption(user: UserProfile): string {
   const effect = EFFECTS[user.effect_key] ?? EFFECTS.fire;
   const fitLbl = user.default_puzzle_fit === "fit" ? "Пропорции (Fit)" : "Заполнить (Cover)";
-  const seamLbl = user.default_puzzle_seam === "seamless" ? "Бесшовный (0px)" : "Для текста (3px)";
+  const seamLbl =
+    user.default_puzzle_seam === "ios_fix"
+      ? "iPhone / iOS (без сдвига строк)"
+      : user.default_puzzle_seam === "seamless"
+        ? "ПК / Android (1:1)"
+        : "Для текста (3px)";
   return (
     `${E.SETTINGS_IOS.html()} <b>Настройки студии</b>\n\n` +
     `<blockquote>` +

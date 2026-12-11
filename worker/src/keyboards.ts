@@ -103,8 +103,13 @@ export function puzzleConfigKb(params: {
   };
 
   const autoActive = cols === recCols && rows === recRows;
-  const fitTxt = fitMode === "fit" ? "Пропорции: Fit" : "Заполнить: Crop";
-  const seamTxt = seamMode === "seamless" ? "Швы: 0px" : "Швы: Текст 3px";
+  const fitTxt = fitMode === "fit" ? "Fit (целиком)" : "Crop (во всю)";
+  const seamTxt =
+    seamMode === "ios_fix"
+      ? "Швы: iPhone/iOS"
+      : seamMode === "seamless"
+        ? "Швы: ПК/Android"
+        : "Швы: Текст 3px";
   const sharpTxt = sharpen ? "Чёткость: Вкл" : "Чёткость: Выкл";
 
   return {
@@ -125,8 +130,8 @@ export function puzzleConfigKb(params: {
         btn("Свой размер", { callbackData: "pzl:custom", icon: E.KEYBOARD }),
       ],
       [presetBtn(2, 2), presetBtn(3, 3), presetBtn(4, 4), presetBtn(5, 5)],
-      [presetBtn(3, 4), presetBtn(4, 3), presetBtn(3, 6), presetBtn(6, 3)],
-      [presetBtn(4, 5), presetBtn(5, 3), presetBtn(6, 4), presetBtn(6, 6)],
+      [presetBtn(3, 1), presetBtn(4, 1), presetBtn(3, 2), presetBtn(4, 2)],
+      [presetBtn(3, 4), presetBtn(4, 3), presetBtn(3, 5), presetBtn(5, 3)],
       [
         btn(fitTxt, { callbackData: "pzl:toggle:fit", icon: E.CROP }),
         btn(seamTxt, { callbackData: "pzl:toggle:seam", icon: E.SHAPES }),
@@ -470,10 +475,17 @@ export function settingsKb(user: UserProfile): InlineKeyboardMarkup {
           callbackData: "set:pzl_fit",
           icon: E.CROP,
         }),
-        btn(user.default_puzzle_seam === "seamless" ? "Швы: 0px" : "Швы: 3px", {
-          callbackData: "set:pzl_seam",
-          icon: E.SHAPES,
-        }),
+        btn(
+          user.default_puzzle_seam === "ios_fix"
+            ? "Швы: iPhone/iOS"
+            : user.default_puzzle_seam === "seamless"
+              ? "Швы: ПК/Android"
+              : "Швы: 3px",
+          {
+            callbackData: "set:pzl_seam",
+            icon: E.SHAPES,
+          },
+        ),
       ],
       [btn("В меню", { callbackData: "nav:home", icon: E.BACK })],
     ],

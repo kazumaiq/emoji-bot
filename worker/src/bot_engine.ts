@@ -45,19 +45,21 @@ import {
   subscriptionGateCaption,
   uploadPromptCaption,
 } from "./texts.ts";
-import type {
-  BannerName,
-  BuildJob,
-  ChannelCheckStatus,
-  FitMode,
-  ImageInfo,
-  PackType,
-  RequiredChannel,
-  SeamMode,
-  TgCallbackQuery,
-  TgChatMember,
-  TgMessage,
-  TgUpdate,
+import {
+  nextSeamMode,
+  normalizeSeamMode,
+  type BannerName,
+  type BuildJob,
+  type ChannelCheckStatus,
+  type FitMode,
+  type ImageInfo,
+  type PackType,
+  type RequiredChannel,
+  type SeamMode,
+  type TgCallbackQuery,
+  type TgChatMember,
+  type TgMessage,
+  type TgUpdate,
 } from "./types.ts";
 
 const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
@@ -1124,12 +1126,14 @@ export class BotEngine {
       user = this.storage.updateUserSetting(uid, "default_puzzle_fit", nxt);
       toast = nxt === "fit" ? "Пазл по умолчанию: Fit" : "Пазл по умолчанию: Crop";
     } else if (key === "pzl_seam") {
-      const nxt: SeamMode = user.default_puzzle_seam === "seamless" ? "text_safe" : "seamless";
+      const nxt: SeamMode = nextSeamMode(user.default_puzzle_seam);
       user = this.storage.updateUserSetting(uid, "default_puzzle_seam", nxt);
       toast =
-        nxt === "seamless"
-          ? "Швы по умолчанию: Бесшовные 0px"
-          : "Швы по умолчанию: Для текста 3px";
+        nxt === "ios_fix"
+          ? "Швы по умолчанию: iPhone / iOS (без сдвига строк)"
+          : nxt === "seamless"
+            ? "Швы по умолчанию: ПК / Android (1:1)"
+            : "Швы по умолчанию: Для текста (3px)";
     }
 
     if (cb.message) {
@@ -1197,7 +1201,12 @@ export class BotEngine {
   ): Promise<void> {
     const user = this.storage.getUser(userId);
     const { image: decoded } = await decodeImage(rawBytes);
-    const trimmed = trimTransparentBorders(decoded, 2);
+    const trimmed = trimTransparentBorders(decoded);
+    const effectiveInfo: ImageInfo = {
+      ...info,
+      width: trimmed.width,
+      height: trimmed.height,
+    };
     const [recCols, recRows] = recommendGrid(trimmed.width, trimmed.height);
     const fitMode = user.default_puzzle_fit;
     const seamMode = user.default_puzzle_seam;
@@ -1205,12 +1214,15 @@ export class BotEngine {
 
     this.storage.setMeta(
       `last_pzl:${userId}`,
-      JSON.stringify({ fileId, info }),
+      JSON.stringify({ fileId, info: effectiveInfo }),
     );
 
-    const previewBytes = await renderPuzzlePreviewFromRgba(trimmed, recCols, recRows, { fitMode });
+    const previewBytes = await renderPuzzlePreviewFromRgba(trimmed, recCols, recRows, {
+      fitMode,
+      seamMode,
+    });
     const caption = puzzleConfigCaption({
-      info,
+      info: effectiveInfo,
       cols: recCols,
       rows: recRows,
       recommended: [recCols, recRows],
@@ -1253,10 +1265,10 @@ export class BotEngine {
       seam_mode: seamMode,
       sharpen,
       custom_title: null,
-      img_w: info.width,
-      img_h: info.height,
-      img_alpha: info.hasAlpha,
-      img_fmt: info.sourceFormat,
+      img_w: effectiveInfo.width,
+      img_h: effectiveInfo.height,
+      img_alpha: effectiveInfo.hasAlpha,
+      img_fmt: effectiveInfo.sourceFormat,
       panel_message_id: sent.message_id,
     });
   }
@@ -1275,7 +1287,7 @@ export class BotEngine {
     const recCols = Number(data.rec_cols ?? cols);
     const recRows = Number(data.rec_rows ?? rows);
     const fitMode: FitMode = data.fit_mode === "cover" ? "cover" : "fit";
-    const seamMode: SeamMode = data.seam_mode === "text_safe" ? "text_safe" : "seamless";
+    const seamMode: SeamMode = normalizeSeamMode(data.seam_mode);
     const sharpen = data.sharpen !== false;
     const customTitle = typeof data.custom_title === "string" ? data.custom_title : null;
     const info: ImageInfo = {
@@ -1307,7 +1319,7 @@ export class BotEngine {
 
     if (rerenderPreview) {
       const raw = await this.tg.downloadFile(fileId);
-      const previewBytes = await renderPuzzlePreview(raw, cols, rows, { fitMode });
+      const previewBytes = await renderPuzzlePreview(raw, cols, rows, { fitMode, seamMode });
       await this.bannerNav.editOrSendPhotoPreview(
         message,
         previewBytes,
@@ -1325,7 +1337,7 @@ export class BotEngine {
         });
       } catch {
         const raw = await this.tg.downloadFile(fileId);
-        const previewBytes = await renderPuzzlePreview(raw, cols, rows, { fitMode });
+        const previewBytes = await renderPuzzlePreview(raw, cols, rows, { fitMode, seamMode });
         await this.bannerNav.editOrSendPhotoPreview(
           message,
           previewBytes,
@@ -1364,9 +1376,15 @@ export class BotEngine {
       rerender = true;
       toast = nxt === "fit" ? "Пропорции сохранены (Fit)" : "Заполнение сетки (Crop)";
     } else if (field === "seam") {
-      const nxt: SeamMode = data.seam_mode === "text_safe" ? "seamless" : "text_safe";
+      const nxt: SeamMode = nextSeamMode(normalizeSeamMode(data.seam_mode));
       this.storage.updateFsmData(uid, { seam_mode: nxt });
-      toast = nxt === "seamless" ? "Бесшовный режим 0px" : "Режим для текста (анти-шов 3px)";
+      rerender = true;
+      toast =
+        nxt === "ios_fix"
+          ? "Режим iPhone / iOS (без сдвига строк)"
+          : nxt === "seamless"
+            ? "Режим ПК / Android (классика 1:1)"
+            : "Режим для текста (отступ 3px)";
     } else if (field === "sharpen") {
       const nxt = data.sharpen === false;
       this.storage.updateFsmData(uid, { sharpen: nxt });
@@ -1412,7 +1430,7 @@ export class BotEngine {
     }
 
     const fitMode: FitMode = data.fit_mode === "cover" ? "cover" : "fit";
-    const seamMode: SeamMode = data.seam_mode === "text_safe" ? "text_safe" : "seamless";
+    const seamMode: SeamMode = normalizeSeamMode(data.seam_mode);
     const sharpen = data.sharpen !== false;
     const recCols = Number(data.rec_cols ?? cols);
     const recRows = Number(data.rec_rows ?? rows);
@@ -1425,7 +1443,7 @@ export class BotEngine {
     };
 
     const raw = await this.tg.downloadFile(fileId);
-    const previewBytes = await renderPuzzlePreview(raw, cols, rows, { fitMode });
+    const previewBytes = await renderPuzzlePreview(raw, cols, rows, { fitMode, seamMode });
 
     if (typeof data.panel_message_id === "number") {
       await this.tg.deleteMessage(message.chat.id, data.panel_message_id);
@@ -1485,7 +1503,7 @@ export class BotEngine {
       const recCols = Number(data.rec_cols ?? cols);
       const recRows = Number(data.rec_rows ?? rows);
       const fitMode: FitMode = data.fit_mode === "cover" ? "cover" : "fit";
-      const seamMode: SeamMode = data.seam_mode === "text_safe" ? "text_safe" : "seamless";
+      const seamMode: SeamMode = normalizeSeamMode(data.seam_mode);
       const sharpen = data.sharpen !== false;
       const info: ImageInfo = {
         width: Number(data.img_w ?? 1000),
@@ -1564,7 +1582,7 @@ export class BotEngine {
     const rows = Number(data.rows ?? 4);
     const total = cols * rows;
     const fitMode: FitMode = data.fit_mode === "cover" ? "cover" : "fit";
-    const seamMode: SeamMode = data.seam_mode === "text_safe" ? "text_safe" : "seamless";
+    const seamMode: SeamMode = normalizeSeamMode(data.seam_mode);
     const sharpen = data.sharpen !== false;
     const customTitle = typeof data.custom_title === "string" ? data.custom_title : null;
 

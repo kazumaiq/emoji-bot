@@ -22,6 +22,7 @@ import {
   decodeImage,
   detectImageFormat,
   inspectImageHeader,
+  iosRowStepPx,
   makeCustomEmoji,
   makeSticker,
   parseGridText,
@@ -52,15 +53,18 @@ import {
   emojiStudioCaption,
   escapeHtml,
   mainMenuCaption,
+  puzzleConfigCaption,
   renderProgressBar,
   subscriptionGateCaption,
 } from "../src/texts.ts";
-import type {
-  ChannelCheckStatus,
-  InlineKeyboardMarkup,
-  RgbaImage,
-  TgChatMember,
-  UserProfile,
+import {
+  nextSeamMode,
+  normalizeSeamMode,
+  type ChannelCheckStatus,
+  type InlineKeyboardMarkup,
+  type RgbaImage,
+  type TgChatMember,
+  type UserProfile,
 } from "../src/types.ts";
 
 // Polyfill ImageData for Emscripten embind in Node.js (exact same logic as worker/src/codecs.ts)
@@ -371,10 +375,121 @@ img.save(buf, format="JPEG", quality=90)
   assert.ok(decTile.data[padPx] > 0 || decTile.data[padPx + 1] > 0 || decTile.data[padPx + 2] > 0);
 
   // Preview rendering
-  const preview = await renderPuzzlePreview(jpg, 4, 3, { fitMode: "fit" });
+  const preview = await renderPuzzlePreview(jpg, 4, 3, { fitMode: "fit", seamMode: "ios_fix" });
   assert.equal(isPng(preview), true);
   const decPrev = await decodePng(preview);
   assert.ok(decPrev.width > 0 && decPrev.height > 0);
+});
+
+test("iOS overlap compensation (ios_fix) reassembles bit-exact on Telegram iOS & prefers crack-free grids", async () => {
+  // 1. Verify calibrated iOS row steps across grid sizes
+  assert.equal(iosRowStepPx(4, 1), 100);
+  assert.equal(iosRowStepPx(3, 3), 90);
+  assert.equal(iosRowStepPx(4, 2), 90);
+  assert.equal(iosRowStepPx(6, 2), 89);
+  assert.equal(iosRowStepPx(10, 10), 86);
+
+  // 2. Build a 2:1 opaque diagonal banner and slice 4x2 in ios_fix mode
+  const banner = makePillowFixture(`
+img = Image.new("RGB", (800, 400), (15, 18, 30))
+d = ImageDraw.Draw(img)
+d.ellipse((30, 30, 770, 370), fill=(120, 40, 210), outline=(255, 255, 255), width=12)
+d.line([(60, 60), (740, 340)], fill=(255, 230, 80), width=16)
+d.line([(60, 340), (740, 60)], fill=(80, 240, 255), width=16)
+img.save(buf, format="PNG")
+`);
+
+  const stepY = iosRowStepPx(4, 2);
+  const canvas = await preparePuzzleCanvas(banner, 4, 2, {
+    fitMode: "cover",
+    seamMode: "ios_fix",
+    sharpen: false,
+  });
+  assert.equal(canvas.width, 400);
+  assert.equal(canvas.height, stepY + 100); // 190 px
+
+  // Slice all 8 tiles and simulate Telegram iOS compositing each row at y = r * stepY
+  const reassembled = new Uint8ClampedArray(canvas.width * canvas.height * 4);
+  for (let i = 0; i < 8; i++) {
+    const asset = await slicePuzzleTile(canvas, 4, 2, i, "ios_fix");
+    assert.equal(asset.width, 100);
+    assert.equal(asset.height, 100);
+    assert.equal(asset.mimeExt, "webp");
+    const { image: tile } = await decodeImage(asset.data);
+    const r = Math.floor(i / 4);
+    const c = i % 4;
+    const ox = c * 100;
+    const oy = r * stepY;
+    for (let y = 0; y < 100; y++) {
+      for (let x = 0; x < 100; x++) {
+        const si = (y * 100 + x) * 4;
+        const di = ((oy + y) * canvas.width + (ox + x)) * 4;
+        reassembled[di] = tile.data[si];
+        reassembled[di + 1] = tile.data[si + 1];
+        reassembled[di + 2] = tile.data[si + 2];
+        reassembled[di + 3] = tile.data[si + 3];
+      }
+    }
+  }
+  // Every single pixel on iOS must match the true canvas with ZERO diff (no missing seam strip!)
+  let diffs = 0;
+  for (let i = 0; i < canvas.data.length; i++) {
+    if (canvas.data[i] !== reassembled[i]) diffs++;
+  }
+  assert.equal(diffs, 0, `expected 0 diffs on iOS reassembly, got ${diffs}`);
+
+  // 3. Wide 2:1 logo recommends 4x2 (zero iOS vertical cracks, zero empty columns) instead of 6x3
+  assert.deepEqual(recommendGrid(1200, 600), [4, 2]);
+  assert.deepEqual(recommendGrid(1300, 600), [4, 2]);
+  assert.deepEqual(recommendGrid(1600, 400), [4, 1]);
+
+  // 4. trimTransparentBorders default strips invisible alpha<=8 export dust
+  const dusty: RgbaImage = { width: 20, height: 20, data: new Uint8ClampedArray(20 * 20 * 4) };
+  // Invisible alpha=5 pixel at (1, 1)
+  dusty.data[(1 * 20 + 1) * 4 + 3] = 5;
+  // Visible opaque square at (6..13, 6..13)
+  for (let y = 6; y < 14; y++) {
+    for (let x = 6; x < 14; x++) {
+      const i = (y * 20 + x) * 4;
+      dusty.data[i] = 200;
+      dusty.data[i + 3] = 255;
+    }
+  }
+  const cleanTrim = trimTransparentBorders(dusty);
+  assert.equal(cleanTrim.width, 8);
+  assert.equal(cleanTrim.height, 8);
+
+  // 5. SeamMode helpers & UI labels
+  assert.equal(normalizeSeamMode(undefined), "ios_fix");
+  assert.equal(normalizeSeamMode("seamless"), "seamless");
+  assert.equal(nextSeamMode("ios_fix"), "seamless");
+  assert.equal(nextSeamMode("seamless"), "text_safe");
+  assert.equal(nextSeamMode("text_safe"), "ios_fix");
+
+  const kb = puzzleConfigKb({
+    cols: 4,
+    rows: 2,
+    recCols: 4,
+    recRows: 2,
+    fitMode: "fit",
+    seamMode: "ios_fix",
+    sharpen: true,
+  });
+  const seamBtn = kb.inline_keyboard.flat().find((b) => b.callback_data === "pzl:toggle:seam");
+  assert.equal(seamBtn?.text, "Швы: iPhone/iOS");
+  assert.ok(kb.inline_keyboard.flat().some((b) => b.callback_data === "pzl:grid:4:2"));
+
+  const cap = puzzleConfigCaption({
+    info: { width: 1200, height: 600, hasAlpha: true, sourceFormat: "PNG" },
+    cols: 6,
+    rows: 2,
+    recommended: [4, 2],
+    fitMode: "fit",
+    seamMode: "ios_fix",
+    sharpen: true,
+  });
+  assert.ok(cap.includes("iPhone / iOS"));
+  assert.ok(cap.includes("Авто 4×2"));
 });
 
 test("Alpha-aware sharpen produces zero edge halo, linear-light downscale preserves bright lines, and monochrome UI is unambiguous", () => {

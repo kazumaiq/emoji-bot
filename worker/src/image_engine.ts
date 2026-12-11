@@ -381,8 +381,8 @@ export function cropRgba(src: RgbaImage, x0: number, y0: number, w: number, h: n
   return { width: w, height: h, data: out };
 }
 
-/** Trim fully empty transparent margins so artwork uses 100% of the target emoji/sticker/puzzle canvas. */
-export function trimTransparentBorders(image: RgbaImage, alphaThreshold = 2): RgbaImage {
+/** Trim empty/near-invisible transparent margins so artwork uses 100% of the target emoji/sticker/puzzle canvas. */
+export function trimTransparentBorders(image: RgbaImage, alphaThreshold = 8): RgbaImage {
   const { width, height, data } = image;
   let minX = width;
   let minY = height;
@@ -707,7 +707,7 @@ export async function makeCustomEmoji(
   const pad = Math.max(0, Math.min(16, options.padding ?? 0));
   const inner = CUSTOM_EMOJI_SIZE - 2 * pad;
   const { image: decoded } = await decodeImage(rawBytes, options.codecs);
-  const image = options.trim === false ? decoded : trimTransparentBorders(decoded, 2);
+  const image = options.trim === false ? decoded : trimTransparentBorders(decoded);
 
   let resized: RgbaImage;
   if (fitMode === "cover") {
@@ -954,7 +954,7 @@ export async function makeSticker(
   const squareFit = options.squareFit ?? false;
 
   const { image: decoded } = await decodeImage(rawBytes, options.codecs);
-  let image = options.trim === false ? decoded : trimTransparentBorders(decoded, 2);
+  let image = options.trim === false ? decoded : trimTransparentBorders(decoded);
 
   let resized: RgbaImage;
   if (outlinePx > 0 || shadow) {
@@ -1027,29 +1027,66 @@ export async function makeSticker(
   });
 }
 
+/** Exact Telegram iOS bubble-free large custom emoji vertical row advance (out of 100 px tile height).
+ *
+ * Telegram iOS draws each custom emoji at `itemSize = floor(fontSize * 24 / 17)` while advancing
+ * TextNode lines by `fontLineHeight + floor(fontLineHeight * 0.12)`, overlapping consecutive rows
+ * vertically by ~10–14%. Slicing with this vertical stride eliminates cropped seams on iOS while
+ * keeping every tile a full 100×100 square (zero black cracks across platforms).
+ */
+export function iosRowStepPx(cols: number, rows: number): number {
+  if (rows <= 1) return CUSTOM_EMOJI_SIZE;
+  const len = Math.max(cols, rows);
+  const mult =
+    len <= 1 ? 1.0 :
+    len === 2 ? 0.84 :
+    len === 3 ? 0.69 :
+    len === 4 ? 0.53 :
+    len === 5 ? 0.46 :
+    len === 6 ? 0.38 :
+    len === 7 ? 0.32 :
+    len === 8 ? 0.27 :
+    len === 9 ? 0.24 : 0.21;
+  const fontSize = Math.floor(94 * mult);
+  const itemSize = Math.floor(((fontSize * 24) / 17) * 3) / 3;
+  const lineHeight = Math.floor(fontSize * 1.145);
+  const lineStep = lineHeight + Math.floor(lineHeight * 0.12);
+  return Math.max(82, Math.min(96, Math.round((lineStep / itemSize) * CUSTOM_EMOJI_SIZE)));
+}
+
+function iosHorizontalGapPenalty(cols: number, rows: number): number {
+  // Telegram iOS TextNodeWithEntities rounds tile frames to 1/3 pt while CTRunDelegate advances by
+  // unfloored `fontSize * 24 / 17`: lengths 2, 3, 4, 9 have 0 dev px gaps; 6, 7, 8, 10+ leave 1–2 px cracks.
+  const len = Math.max(cols, rows);
+  if (len <= 4 || len === 9) return 0;
+  if (len === 5) return 0.015;
+  return 0.045;
+}
+
 export function recommendGrid(width: number, height: number): [number, number] {
   const ratio = width / Math.max(1, height);
   const candidates: [number, number][] = [
     [3, 1],
     [4, 1],
     [5, 1],
+    [2, 2],
     [3, 2],
     [2, 3],
     [4, 2],
     [2, 4],
     [3, 3],
-    [4, 4],
-    [3, 4],
     [4, 3],
-    [3, 5],
-    [5, 3],
-    [3, 6],
-    [6, 3],
-    [4, 5],
-    [5, 4],
+    [3, 4],
+    [4, 4],
     [5, 2],
     [2, 5],
+    [5, 3],
+    [3, 5],
+    [5, 4],
+    [4, 5],
     [6, 2],
+    [6, 3],
+    [3, 6],
     [6, 4],
     [4, 6],
   ];
@@ -1059,8 +1096,9 @@ export function recommendGrid(width: number, height: number): [number, number] {
   for (const [c, r] of candidates) {
     const gridRatio = c / r;
     const ratioErr = Math.abs(Math.log(ratio / gridRatio));
-    const sizePenalty = Math.abs(c * r - 16) * 0.012;
-    const score = ratioErr + sizePenalty;
+    const sizePenalty = Math.abs(c * r - 13) * 0.008;
+    const gapPenalty = iosHorizontalGapPenalty(c, r);
+    const score = ratioErr + sizePenalty + gapPenalty;
     if (score < bestScore) {
       bestScore = score;
       best = [c, r];
@@ -1120,15 +1158,16 @@ export async function preparePuzzleCanvas(
     throw new Error(`Invalid puzzle grid: ${cols}x${rows}`);
   }
   const fitMode = options.fitMode ?? "fit";
-  const seamMode = options.seamMode ?? "seamless";
+  const seamMode = options.seamMode ?? "ios_fix";
   const sharpen = options.sharpen ?? true;
 
   const { image: decoded } = await decodeImage(rawBytes, options.codecs);
-  const image = options.trim === false ? decoded : trimTransparentBorders(decoded, 2);
-  const pad = seamMode === "seamless" ? 0 : 3;
+  const image = options.trim === false ? decoded : trimTransparentBorders(decoded);
+  const pad = seamMode === "text_safe" ? 3 : 0;
   const inner = CUSTOM_EMOJI_SIZE - 2 * pad;
+  const stepY = seamMode === "ios_fix" ? iosRowStepPx(cols, rows) : inner;
   const canvasW = cols * inner;
-  const canvasH = rows * inner;
+  const canvasH = rows <= 1 ? inner : (rows - 1) * stepY + inner;
 
   let mosaic: RgbaImage;
   if (fitMode === "cover") {
@@ -1158,18 +1197,19 @@ export async function slicePuzzleTile(
   cols: number,
   rows: number,
   tileIndex: number,
-  seamMode: SeamMode = "seamless",
+  seamMode: SeamMode = "ios_fix",
   codecs: ImageCodecs = defaultCodecs,
 ): Promise<EncodedAsset> {
-  const pad = seamMode === "seamless" ? 0 : 3;
+  const pad = seamMode === "text_safe" ? 3 : 0;
   const inner = CUSTOM_EMOJI_SIZE - 2 * pad;
+  const stepY = seamMode === "ios_fix" ? iosRowStepPx(cols, rows) : inner;
   const r = Math.floor(tileIndex / cols);
   const c = tileIndex % cols;
   if (r < 0 || r >= rows || c < 0 || c >= cols) {
     throw new Error(`Tile index ${tileIndex} out of bounds for ${cols}x${rows}`);
   }
 
-  const core = cropRgba(mosaic, c * inner, r * inner, inner, inner);
+  const core = cropRgba(mosaic, c * inner, r * stepY, inner, inner);
   let tile: RgbaImage;
   if (pad > 0) {
     tile = {
@@ -1192,14 +1232,19 @@ export async function renderPuzzlePreviewFromRgba(
   image: RgbaImage,
   cols: number,
   rows: number,
-  options: { fitMode?: FitMode; maxPreviewDim?: number } = {},
+  options: { fitMode?: FitMode; seamMode?: SeamMode; maxPreviewDim?: number } = {},
 ): Promise<Uint8Array> {
   const fitMode = options.fitMode ?? "fit";
+  const seamMode = options.seamMode ?? "seamless";
   const maxDim = options.maxPreviewDim ?? 540;
 
   const cell = Math.max(40, Math.min(120, Math.floor(maxDim / Math.max(cols, rows))));
+  const rowStep =
+    seamMode === "ios_fix" && rows > 1
+      ? Math.round(cell * (iosRowStepPx(cols, rows) / CUSTOM_EMOJI_SIZE))
+      : cell;
   const canvasW = cols * cell;
-  const canvasH = rows * cell;
+  const canvasH = rows <= 1 ? cell : (rows - 1) * rowStep + cell;
 
   // Dark studio checkerboard background
   const bg: RgbaImage = {
@@ -1250,9 +1295,9 @@ export async function renderPuzzlePreviewFromRgba(
       blendPixel(x + 1, y, 0, 0, 0, 120);
     }
   }
-  // Horizontal cut lines
+  // Horizontal cut lines (at actual row start boundary)
   for (let r = 1; r < rows; r++) {
-    const y = r * cell;
+    const y = r * rowStep;
     for (let x = 0; x < canvasW; x++) {
       blendPixel(x, y - 1, 0, 0, 0, 120);
       blendPixel(x, y, 255, 255, 255, 210);
@@ -1279,9 +1324,9 @@ export async function renderPuzzlePreview(
   rawBytes: Uint8Array,
   cols: number,
   rows: number,
-  options: { fitMode?: FitMode; maxPreviewDim?: number; trim?: boolean; codecs?: ImageCodecs } = {},
+  options: { fitMode?: FitMode; seamMode?: SeamMode; maxPreviewDim?: number; trim?: boolean; codecs?: ImageCodecs } = {},
 ): Promise<Uint8Array> {
   const { image: decoded } = await decodeImage(rawBytes, options.codecs);
-  const image = options.trim === false ? decoded : trimTransparentBorders(decoded, 2);
+  const image = options.trim === false ? decoded : trimTransparentBorders(decoded);
   return renderPuzzlePreviewFromRgba(image, cols, rows, options);
 }

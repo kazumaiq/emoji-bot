@@ -1,10 +1,23 @@
 /** Shared TypeScript types for Cloudflare Workers Free Emoji Studio Bot. */
 
 export type FitMode = "fit" | "cover";
-export type SeamMode = "seamless" | "text_safe";
+export type SeamMode = "ios_fix" | "seamless" | "text_safe";
 export type PackType = "puzzle" | "emoji" | "sticker";
 export type BannerName = "home" | "upload" | "puzzle" | "emoji" | "sticker";
 export type ButtonStyle = "primary" | "success" | "danger" | undefined;
+
+export function normalizeSeamMode(value: unknown): SeamMode {
+  if (value === "seamless" || value === "text_safe" || value === "ios_fix") {
+    return value;
+  }
+  return "ios_fix";
+}
+
+export function nextSeamMode(current: SeamMode): SeamMode {
+  if (current === "ios_fix") return "seamless";
+  if (current === "seamless") return "text_safe";
+  return "ios_fix";
+}
 
 export interface Env {
   EMOJI_BOT_CONTAINER: DurableObjectNamespace;

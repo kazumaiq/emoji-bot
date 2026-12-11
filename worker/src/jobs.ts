@@ -22,7 +22,7 @@ import {
   renderProgressBar,
   stickerDoneCaption,
 } from "./texts.ts";
-import type { BuildJob, InputSticker, RgbaImage } from "./types.ts";
+import { normalizeSeamMode, type BuildJob, type InputSticker, type RgbaImage } from "./types.ts";
 
 export const MAX_INITIAL_STICKERS = 50;
 export const MAX_EMOJI_PACK_ITEMS = 200;
@@ -145,7 +145,7 @@ async function stepPuzzleJob(
     const raw = await tg.downloadFile(job.sourceFileId);
     const canvas = await preparePuzzleCanvas(raw, cols, rows, {
       fitMode: job.fitMode ?? "fit",
-      seamMode: job.seamMode ?? "seamless",
+      seamMode: normalizeSeamMode(job.seamMode),
       sharpen: job.sharpen ?? true,
     });
     job.canvasWidth = canvas.width;
@@ -173,7 +173,7 @@ async function stepPuzzleJob(
     const indices: number[] = [];
     for (let i = startIdx; i < endIdx; i++) indices.push(i);
 
-    const seamMode = job.seamMode ?? "seamless";
+    const seamMode = normalizeSeamMode(job.seamMode);
     const uploaded = await Promise.all(
       indices.map(async (tileIdx) => {
         const asset = await slicePuzzleTile(mosaic, cols, rows, tileIdx, seamMode);

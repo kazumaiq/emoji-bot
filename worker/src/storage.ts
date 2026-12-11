@@ -1,11 +1,12 @@
 /** SQLite-backed Durable Object storage repository (100% available on Cloudflare Workers Free). */
 
-import type {
-  BuildJob,
-  FsmRecord,
-  PackRecord,
-  PackType,
-  UserProfile,
+import {
+  normalizeSeamMode,
+  type BuildJob,
+  type FsmRecord,
+  type PackRecord,
+  type PackType,
+  type UserProfile,
 } from "./types.ts";
 
 const ALLOWED_SETTING_FIELDS = new Set([
@@ -41,7 +42,7 @@ export class BotStorage {
         animations_enabled INTEGER NOT NULL DEFAULT 1,
         sharpen_enabled INTEGER NOT NULL DEFAULT 1,
         default_puzzle_fit TEXT NOT NULL DEFAULT 'fit',
-        default_puzzle_seam TEXT NOT NULL DEFAULT 'seamless',
+        default_puzzle_seam TEXT NOT NULL DEFAULT 'ios_fix',
         default_emoji_fit TEXT NOT NULL DEFAULT 'fit',
         sticker_outline INTEGER NOT NULL DEFAULT 0,
         sticker_rounded INTEGER NOT NULL DEFAULT 0,
@@ -109,6 +110,15 @@ export class BotStorage {
         seen_at INTEGER NOT NULL
       );
     `);
+
+    // One-time migration: switch legacy default 'seamless' users to 'ios_fix' so Telegram iOS
+    // row-overlap compensation works immediately out of the box without resetting future user choices.
+    if (!this.getMeta("migrated_ios_seam_v1")) {
+      this.sql.exec(
+        "UPDATE users SET default_puzzle_seam = 'ios_fix' WHERE default_puzzle_seam = 'seamless'",
+      );
+      this.setMeta("migrated_ios_seam_v1", "1");
+    }
   }
 
   // --- Update deduplication ---
@@ -162,9 +172,7 @@ export class BotStorage {
       animations_enabled: Boolean(row.animations_enabled),
       sharpen_enabled: Boolean(row.sharpen_enabled),
       default_puzzle_fit: (String(row.default_puzzle_fit) === "cover" ? "cover" : "fit"),
-      default_puzzle_seam: (String(row.default_puzzle_seam) === "text_safe"
-        ? "text_safe"
-        : "seamless"),
+      default_puzzle_seam: normalizeSeamMode(row.default_puzzle_seam),
       default_emoji_fit: (String(row.default_emoji_fit) === "cover" ? "cover" : "fit"),
       sticker_outline: Number(row.sticker_outline ?? 0),
       sticker_rounded: Boolean(row.sticker_rounded),
