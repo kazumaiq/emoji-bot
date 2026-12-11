@@ -8,7 +8,7 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
-import { BOT_COMMANDS, BotEngine } from "./bot_engine.ts";
+import { BOT_COMMANDS, BotEngine, parseRequiredChannels } from "./bot_engine.ts";
 import { decodeJpegWasm, decodeWebpWasm, encodeWebpWasm } from "./codecs.ts";
 import { registerDefaultCodecs } from "./image_engine.ts";
 import { processNextJobStep } from "./jobs.ts";
@@ -123,6 +123,7 @@ export class EmojiBotContainer extends DurableObject<Env> {
           .map((s) => Number.parseInt(s.trim(), 10))
           .filter((n) => Number.isFinite(n) && n > 0),
       );
+      const requiredChannels = parseRequiredChannels(this.env.REQUIRED_CHANNELS);
       const nav = new BannerNav(this.tgClient, this.storageRepo, this.env.ASSETS, brand);
       this.botEngine = new BotEngine(
         this.tgClient,
@@ -136,6 +137,7 @@ export class EmojiBotContainer extends DurableObject<Env> {
           }
         },
         adminIds,
+        requiredChannels,
       );
     }
 
@@ -187,12 +189,14 @@ export class EmojiBotContainer extends DurableObject<Env> {
       registeredNow = true;
     }
 
+    const requiredChannels = parseRequiredChannels(this.env.REQUIRED_CHANNELS);
     return {
       ok: true,
       status: "ok",
       mode: "cloudflare-workers-free",
       brand,
       bot: me.username ? `@${me.username}` : String(me.id),
+      required_channels: requiredChannels.map((c) => c.chatId),
       webhook_url: fullUrl,
       webhook_registered: true,
       registered_now: registeredNow,

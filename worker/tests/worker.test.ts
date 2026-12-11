@@ -8,6 +8,12 @@ import mozjpegDecFactory from "@jsquash/jpeg/codec/dec/mozjpeg_dec.js";
 import webpDecFactory from "@jsquash/webp/codec/dec/webp_dec.js";
 import webpEncFactory from "@jsquash/webp/codec/enc/webp_enc.js";
 
+import {
+  BotEngine,
+  DEFAULT_REQUIRED_CHANNELS,
+  isChatMemberSubscribed,
+  parseRequiredChannels,
+} from "../src/bot_engine.ts";
 import { E, getEffectId, nextEffectKey } from "../src/emojis.ts";
 import {
   CUSTOM_EMOJI_SIZE,
@@ -30,15 +36,26 @@ import {
   puzzleConfigKb,
   settingsKb,
   stripKeyboardExtras,
+  subscriptionGateKb,
 } from "../src/keyboards.ts";
+import type { BannerNav } from "../src/media_nav.ts";
 import { decodePng, encodePng, isPng } from "../src/png.ts";
+import type { BotStorage } from "../src/storage.ts";
+import { TelegramApiError, type TelegramClient } from "../src/telegram.ts";
 import {
   buildPuzzleHtml,
   escapeHtml,
   mainMenuCaption,
   renderProgressBar,
+  subscriptionGateCaption,
 } from "../src/texts.ts";
-import type { RgbaImage, UserProfile } from "../src/types.ts";
+import type {
+  ChannelCheckStatus,
+  InlineKeyboardMarkup,
+  RgbaImage,
+  TgChatMember,
+  UserProfile,
+} from "../src/types.ts";
 
 // Polyfill ImageData for Emscripten embind in Node.js (exact same logic as worker/src/codecs.ts)
 if (typeof (globalThis as Record<string, unknown>).ImageData === "undefined") {
@@ -434,3 +451,301 @@ test("Grid helpers, pack short_name, keyboards fallback, and HTML formatting", (
   assert.ok(E.PUZZLE.html().includes(E.PUZZLE.id));
   assert.equal(escapeHtml('a<b>&"c'), "a&lt;b&gt;&amp;&quot;c");
 });
+
+test("Mandatory subscription helpers, keyboard, fallback, and HTML caption", () => {
+  assert.equal(DEFAULT_REQUIRED_CHANNELS.length, 2);
+  assert.equal(DEFAULT_REQUIRED_CHANNELS[0].chatId, "@kazumaiqq");
+  assert.equal(DEFAULT_REQUIRED_CHANNELS[0].url, "https://t.me/kazumaiqq");
+  assert.equal(DEFAULT_REQUIRED_CHANNELS[1].chatId, "@cxrnermusic");
+  assert.equal(DEFAULT_REQUIRED_CHANNELS[1].url, "https://t.me/cxrnermusic");
+
+  // Telegram chat member status checks
+  assert.equal(isChatMemberSubscribed({ status: "creator" }), true);
+  assert.equal(isChatMemberSubscribed({ status: "administrator" }), true);
+  assert.equal(isChatMemberSubscribed({ status: "member" }), true);
+  assert.equal(isChatMemberSubscribed({ status: "restricted", is_member: true }), true);
+  assert.equal(isChatMemberSubscribed({ status: "restricted", is_member: false }), false);
+  assert.equal(isChatMemberSubscribed({ status: "restricted" }), false);
+  assert.equal(isChatMemberSubscribed({ status: "left" }), false);
+  assert.equal(isChatMemberSubscribed({ status: "kicked" }), false);
+  assert.equal(isChatMemberSubscribed(null), false);
+
+  // Env parser
+  assert.deepEqual(parseRequiredChannels(undefined), [...DEFAULT_REQUIRED_CHANNELS]);
+  assert.deepEqual(parseRequiredChannels("   "), [...DEFAULT_REQUIRED_CHANNELS]);
+  assert.deepEqual(parseRequiredChannels("off"), []);
+  assert.deepEqual(parseRequiredChannels("https://t.me/kazumaiqq, @cxrnermusic|Спонсор"), [
+    { chatId: "@kazumaiqq", title: "@kazumaiqq", url: "https://t.me/kazumaiqq" },
+    { chatId: "@cxrnermusic", title: "Спонсор", url: "https://t.me/cxrnermusic" },
+  ]);
+  assert.deepEqual(parseRequiredChannels("-1001234567890|Приватный|https://t.me/+abc123"), [
+    { chatId: "-1001234567890", title: "Приватный", url: "https://t.me/+abc123" },
+  ]);
+
+  // Gate keyboard & caption
+  const statuses: ChannelCheckStatus[] = [
+    { channel: DEFAULT_REQUIRED_CHANNELS[0], subscribed: true },
+    { channel: DEFAULT_REQUIRED_CHANNELS[1], subscribed: false },
+  ];
+  const kb = subscriptionGateKb(statuses);
+  assert.equal(kb.inline_keyboard.length, 3);
+  assert.equal(kb.inline_keyboard[0][0].url, "https://t.me/kazumaiqq");
+  assert.equal(kb.inline_keyboard[0][0].style, undefined);
+  assert.equal(kb.inline_keyboard[0][0].icon_custom_emoji_id, E.CHECK.id);
+  assert.equal(kb.inline_keyboard[1][0].url, "https://t.me/cxrnermusic");
+  assert.equal(kb.inline_keyboard[1][0].style, "primary");
+  assert.equal(kb.inline_keyboard[2][0].callback_data, "sub:check");
+  assert.equal(kb.inline_keyboard[2][0].style, "success");
+
+  const stripped = stripKeyboardExtras(kb);
+  assert.equal(stripped.inline_keyboard[0][0].icon_custom_emoji_id, undefined);
+  assert.equal(stripped.inline_keyboard[0][0].url, "https://t.me/kazumaiqq");
+  assert.equal(stripped.inline_keyboard[2][0].callback_data, "sub:check");
+
+  const cap = subscriptionGateCaption("EmojiStudio", statuses);
+  assert.ok(cap.includes("https://t.me/kazumaiqq"));
+  assert.ok(cap.includes("https://t.me/cxrnermusic"));
+  assert.ok(cap.includes("подписан"));
+  assert.ok(cap.includes("нужна подписка"));
+  assert.ok(!cap.includes("Подсказка для админа"));
+
+  const adminCap = subscriptionGateCaption("EmojiStudio", statuses, "Нужны права админа");
+  assert.ok(adminCap.includes("Подсказка для админа"));
+  assert.ok(adminCap.includes("Нужны права админа"));
+});
+
+test("BotEngine gates messages and callbacks until user subscribes to both required channels", async () => {
+  const seen = new Set<number>();
+  const meta = new Map<string, string>();
+  const users = new Map<number, UserProfile>();
+  const memberStates = new Map<string, TgChatMember | Error>();
+  let getChatMemberCalls = 0;
+
+  const sentScreens: Array<{ banner: string; caption: string; markup: InlineKeyboardMarkup }> = [];
+  const editedScreens: Array<{ banner: string; caption: string; markup: InlineKeyboardMarkup }> = [];
+  const callbackAnswers: Array<{ id: string; text?: string; alert?: boolean }> = [];
+  const sentMessages: Array<{ chatId: number; text: string }> = [];
+
+  const mockStorage = {
+    markUpdateSeen: (id: number) => {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    },
+    getMeta: (k: string) => meta.get(k) ?? null,
+    setMeta: (k: string, v: string) => {
+      meta.set(k, v);
+    },
+    deleteMeta: (k: string) => {
+      meta.delete(k);
+    },
+    clearFsm: () => {},
+    getFsm: () => ({ state: null, data: {} }),
+    ensureUser: (userId: number, username: string | null, firstName: string) => {
+      const profile: UserProfile = {
+        user_id: userId,
+        username,
+        first_name: firstName,
+        joined_at: "2026-12-10T10:00:00Z",
+        effect_key: "fire",
+        animations_enabled: false,
+        sharpen_enabled: true,
+        default_puzzle_fit: "fit",
+        default_puzzle_seam: "seamless",
+        default_emoji_fit: "fit",
+        sticker_outline: 0,
+        sticker_rounded: false,
+        sticker_shadow: false,
+        sticker_square: false,
+        puzzles_count: 0,
+        emojis_count: 0,
+        stickers_count: 0,
+      };
+      users.set(userId, profile);
+      return profile;
+    },
+    getUser: (userId: number) => users.get(userId) ?? mockStorage.ensureUser(userId, null, ""),
+    getGlobalStats: () => ({
+      usersTotal: users.size,
+      packsTotal: 0,
+      puzzlesTotal: 0,
+      emojisTotal: 0,
+      stickersTotal: 0,
+      activeJobs: 0,
+    }),
+  } as unknown as BotStorage;
+
+  const mockTg = {
+    getChatMember: async (chatId: string | number, userId: number) => {
+      getChatMemberCalls++;
+      const entry = memberStates.get(`${chatId}:${userId}`);
+      if (entry instanceof Error) throw entry;
+      return entry ?? { status: "left" };
+    },
+    answerCallbackQuery: async (id: string, text?: string, showAlert = false) => {
+      callbackAnswers.push({ id, text, alert: showAlert });
+    },
+    sendMessage: async (params: { chatId: number; text: string }) => {
+      sentMessages.push({ chatId: params.chatId, text: params.text });
+      return { message_id: 100, chat: { id: params.chatId, type: "private" }, date: 1 };
+    },
+  } as unknown as TelegramClient;
+
+  const mockNav = {
+    sendScreen: async (
+      _chatId: number,
+      banner: string,
+      caption: string,
+      markup: InlineKeyboardMarkup,
+    ) => {
+      sentScreens.push({ banner, caption, markup });
+      return { message_id: 10, chat: { id: 1, type: "private" }, date: 1 };
+    },
+    editOrSendScreen: async (
+      _msg: unknown,
+      banner: string,
+      caption: string,
+      markup: InlineKeyboardMarkup,
+    ) => {
+      editedScreens.push({ banner, caption, markup });
+      return { message_id: 10, chat: { id: 1, type: "private" }, date: 1 };
+    },
+  } as unknown as BannerNav;
+
+  const engine = new BotEngine(
+    mockTg,
+    mockStorage,
+    mockNav,
+    "EmojiStudio",
+    async () => {},
+    new Set([881379104]),
+  );
+
+  // 1. Unsubscribed user sends /start -> blocked with subscription gate
+  await engine.handleUpdate({
+    update_id: 1,
+    message: {
+      message_id: 1,
+      from: { id: 42, first_name: "Alice" },
+      chat: { id: 42, type: "private" },
+      date: 1,
+      text: "/start",
+    },
+  });
+  assert.equal(getChatMemberCalls, 2);
+  assert.equal(sentScreens.length, 1);
+  assert.ok(sentScreens[0].caption.includes("https://t.me/kazumaiqq"));
+  assert.ok(sentScreens[0].caption.includes("https://t.me/cxrnermusic"));
+  assert.equal(sentScreens[0].markup.inline_keyboard[2][0].callback_data, "sub:check");
+  assert.equal(users.size, 0);
+
+  // 2. Unsubscribed user sends a photo directly -> blocked before downloading image
+  await engine.handleUpdate({
+    update_id: 2,
+    message: {
+      message_id: 2,
+      from: { id: 42, first_name: "Alice" },
+      chat: { id: 42, type: "private" },
+      date: 2,
+      photo: [{ file_id: "f1", file_unique_id: "u1", width: 200, height: 200 }],
+    },
+  });
+  assert.equal(sentScreens.length, 2);
+  assert.ok(sentScreens[1].caption.includes("Доступ к студии EmojiStudio"));
+
+  // 3. User subscribes to developer channel ONLY and clicks "Проверить подписку"
+  memberStates.set("@kazumaiqq:42", { status: "member" });
+  await engine.handleUpdate({
+    update_id: 3,
+    callback_query: {
+      id: "cb1",
+      from: { id: 42, first_name: "Alice" },
+      data: "sub:check",
+      message: {
+        message_id: 10,
+        chat: { id: 42, type: "private" },
+        date: 3,
+        animation: { file_id: "anim1", file_unique_id: "au1" },
+      },
+    },
+  });
+  assert.equal(editedScreens.length, 1);
+  assert.ok(editedScreens[0].caption.includes("подписан"));
+  assert.ok(editedScreens[0].caption.includes("нужна подписка"));
+  assert.equal(callbackAnswers[0].alert, true);
+  assert.ok(callbackAnswers[0].text?.includes("Канал спонсора"));
+
+  // 4. User subscribes to sponsor channel too and clicks "Проверить подписку" -> enters main menu
+  memberStates.set("@cxrnermusic:42", { status: "member" });
+  await engine.handleUpdate({
+    update_id: 4,
+    callback_query: {
+      id: "cb2",
+      from: { id: 42, first_name: "Alice" },
+      data: "sub:check",
+      message: {
+        message_id: 10,
+        chat: { id: 42, type: "private" },
+        date: 4,
+        animation: { file_id: "anim1", file_unique_id: "au1" },
+      },
+    },
+  });
+  assert.equal(editedScreens.length, 2);
+  assert.ok(editedScreens[1].caption.includes("студия премиум-эмодзи"));
+  assert.equal(callbackAnswers[1].alert, false);
+  assert.ok(meta.has("sub_ok:42"));
+
+  // 5. Subsequent callback uses 5-min cache without extra getChatMember API calls
+  const callsBeforeCacheHit = getChatMemberCalls;
+  await engine.handleUpdate({
+    update_id: 5,
+    callback_query: {
+      id: "cb3",
+      from: { id: 42, first_name: "Alice" },
+      data: "nav:settings",
+      message: {
+        message_id: 10,
+        chat: { id: 42, type: "private" },
+        date: 5,
+        animation: { file_id: "anim1", file_unique_id: "au1" },
+      },
+    },
+  });
+  assert.equal(getChatMemberCalls, callsBeforeCacheHit);
+  assert.equal(editedScreens.length, 3);
+  assert.ok(editedScreens[2].caption.includes("Настройки студии"));
+
+  // 6. Admin sees diagnostic hint if getChatMember throws (bot not yet admin in channel) & can always run /admin
+  memberStates.set(
+    "@cxrnermusic:881379104",
+    new TelegramApiError("getChatMember", 400, "Bad Request: member list is inaccessible"),
+  );
+  memberStates.set("@kazumaiqq:881379104", { status: "creator" });
+  await engine.handleUpdate({
+    update_id: 6,
+    message: {
+      message_id: 6,
+      from: { id: 881379104, first_name: "kazumaiq" },
+      chat: { id: 881379104, type: "private" },
+      date: 6,
+      text: "/start",
+    },
+  });
+  assert.ok(sentScreens[2].caption.includes("Подсказка для админа"));
+  assert.ok(sentScreens[2].caption.includes("@cxrnermusic"));
+
+  await engine.handleUpdate({
+    update_id: 7,
+    message: {
+      message_id: 7,
+      from: { id: 881379104, first_name: "kazumaiq" },
+      chat: { id: 881379104, type: "private" },
+      date: 7,
+      text: "/admin",
+    },
+  });
+  assert.equal(sentMessages.length, 1);
+  assert.ok(sentMessages[0].text.includes("@kazumaiqq, @cxrnermusic"));
+});
+

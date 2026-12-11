@@ -146,6 +146,10 @@ export class BotStorage {
     );
   }
 
+  deleteMeta(key: string): void {
+    this.sql.exec("DELETE FROM meta WHERE key = ?", key);
+  }
+
   // --- Users ---
 
   private rowToUser(row: Record<string, SqlStorageValue>): UserProfile {

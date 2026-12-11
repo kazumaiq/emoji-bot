@@ -4,6 +4,7 @@ import { E, EFFECTS } from "./emojis.ts";
 import {
   formatJoinedPretty,
   packGridLabel,
+  type ChannelCheckStatus,
   type FitMode,
   type ImageInfo,
   type PackRecord,
@@ -395,4 +396,38 @@ export function infoCaption(brandName: string): string {
     `• Прозрачный фон сохраняется во всех трёх режимах автоматически.` +
     `</blockquote>`
   );
+}
+
+export function subscriptionGateCaption(
+  brandName: string,
+  statuses: ChannelCheckStatus[],
+  adminErrorHint?: string | null,
+): string {
+  const safeBrand = escapeHtml(brandName);
+  const lines = statuses.map(({ channel, subscribed }) => {
+    const icon = subscribed ? E.CHECK.html() : E.CROSS.html();
+    const stateLabel = subscribed ? "подписан" : "нужна подписка";
+    return `${icon} <a href="${escapeHtml(channel.url)}">${escapeHtml(channel.title)}</a> — <b>${stateLabel}</b>`;
+  });
+
+  const pluralPrompt =
+    statuses.length === 1
+      ? "Чтобы пользоваться ботом, подпишись на канал:"
+      : statuses.length === 2
+        ? "Чтобы пользоваться ботом, подпишись на оба канала:"
+        : "Чтобы пользоваться ботом, подпишись на обязательные каналы:";
+
+  let body =
+    `${E.SHIELD_CHECK.html()} <b>Доступ к студии ${safeBrand}</b>\n\n` +
+    `${pluralPrompt}\n\n` +
+    `<blockquote>${lines.join("\n")}</blockquote>\n` +
+    `${E.VERIFIED.html()} После подписки нажми кнопку <b>«Проверить подписку»</b> ниже.`;
+
+  if (adminErrorHint) {
+    body +=
+      `\n\n<blockquote>${E.WARNING.html()} <b>Подсказка для админа:</b>\n` +
+      `${adminErrorHint}</blockquote>`;
+  }
+
+  return body;
 }

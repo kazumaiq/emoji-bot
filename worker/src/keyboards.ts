@@ -5,6 +5,7 @@ import {
   packGridLabel,
   packUrl,
   type ButtonStyle,
+  type ChannelCheckStatus,
   type FitMode,
   type InlineKeyboardButton,
   type InlineKeyboardMarkup,
@@ -474,4 +475,27 @@ export function settingsKb(user: UserProfile): InlineKeyboardMarkup {
       [btn("В меню", { callbackData: "nav:home", icon: E.BACK })],
     ],
   };
+}
+
+export function subscriptionGateKb(statuses: ChannelCheckStatus[]): InlineKeyboardMarkup {
+  const rows: InlineKeyboardButton[][] = statuses.map((item, idx) => {
+    const icon = item.subscribed ? E.CHECK : idx === 0 ? E.TELEGRAM : E.STAR_TG;
+    return [
+      btn(item.channel.title, {
+        url: item.channel.url,
+        icon,
+        style: item.subscribed ? undefined : "primary",
+      }),
+    ];
+  });
+
+  rows.push([
+    btn("Проверить подписку", {
+      callbackData: "sub:check",
+      icon: E.VERIFIED,
+      style: "success",
+    }),
+  ]);
+
+  return { inline_keyboard: rows };
 }

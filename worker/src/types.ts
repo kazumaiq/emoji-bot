@@ -16,8 +16,26 @@ export interface Env {
   WEBHOOK_PATH?: string;
   BRAND_NAME?: string;
   ADMIN_IDS?: string;
+  REQUIRED_CHANNELS?: string;
   DEFAULT_EFFECTS_ENABLED?: string;
   DEFAULT_ANIMATIONS_ENABLED?: string;
+}
+
+export interface RequiredChannel {
+  chatId: string;
+  title: string;
+  url: string;
+}
+
+export interface ChannelCheckStatus {
+  channel: RequiredChannel;
+  subscribed: boolean;
+  error?: string;
+}
+
+export interface TgChatMember {
+  status: string;
+  is_member?: boolean;
 }
 
 export interface UserProfile {

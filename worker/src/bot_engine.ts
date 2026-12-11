@@ -21,6 +21,7 @@ import {
   quickImageKb,
   settingsKb,
   stickerStudioKb,
+  subscriptionGateKb,
 } from "./keyboards.ts";
 import type { BannerNav } from "./media_nav.ts";
 import type { BotStorage } from "./storage.ts";
@@ -39,16 +40,20 @@ import {
   quickImageCaption,
   settingsCaption,
   stickerStudioCaption,
+  subscriptionGateCaption,
   uploadPromptCaption,
 } from "./texts.ts";
 import type {
   BannerName,
   BuildJob,
+  ChannelCheckStatus,
   FitMode,
   ImageInfo,
   PackType,
+  RequiredChannel,
   SeamMode,
   TgCallbackQuery,
+  TgChatMember,
   TgMessage,
   TgUpdate,
 } from "./types.ts";
@@ -57,6 +62,62 @@ const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 const ALLOWED_EXTS = new Set([".png", ".webp", ".jpg", ".jpeg"]);
 const OUTLINE_CYCLE = [0, 10, 16];
 const PAGE_SIZE = 6;
+const SUB_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export const DEFAULT_REQUIRED_CHANNELS: readonly RequiredChannel[] = [
+  {
+    chatId: "@kazumaiqq",
+    title: "Канал разработчика",
+    url: "https://t.me/kazumaiqq",
+  },
+  {
+    chatId: "@cxrnermusic",
+    title: "Канал спонсора",
+    url: "https://t.me/cxrnermusic",
+  },
+];
+
+export function isChatMemberSubscribed(member: TgChatMember | null | undefined): boolean {
+  if (!member) return false;
+  const status = member.status;
+  if (status === "creator" || status === "administrator" || status === "member") {
+    return true;
+  }
+  if (status === "restricted") {
+    return member.is_member === true;
+  }
+  return false;
+}
+
+export function parseRequiredChannels(raw?: string): RequiredChannel[] {
+  if (raw === undefined || raw.trim() === "") {
+    return [...DEFAULT_REQUIRED_CHANNELS];
+  }
+  const trimmed = raw.trim();
+  if (trimmed.toLowerCase() === "off" || trimmed.toLowerCase() === "none") {
+    return [];
+  }
+  const result: RequiredChannel[] = [];
+  for (const entry of trimmed.split(/[\n,;]+/)) {
+    const part = entry.trim();
+    if (!part) continue;
+    const segments = part.split("|").map((s) => s.trim());
+    let chatId = segments[0] ?? "";
+    if (!chatId) continue;
+    const linkMatch = chatId.match(/^https?:\/\/t\.me\/([A-Za-z0-9_]{4,})\/?$/i);
+    if (linkMatch) {
+      chatId = `@${linkMatch[1]}`;
+    } else if (!chatId.startsWith("@") && !/^-?\d+$/.test(chatId)) {
+      chatId = `@${chatId}`;
+    }
+    const username = chatId.startsWith("@") ? chatId.slice(1) : "";
+    const title = segments[1] || (username ? `@${username}` : chatId);
+    const url = segments[2] || (username ? `https://t.me/${username}` : "");
+    if (!url) continue;
+    result.push({ chatId, title, url });
+  }
+  return result;
+}
 
 export const BOT_COMMANDS = [
   { command: "start", description: "Главное меню студии" },
@@ -99,6 +160,7 @@ export class BotEngine {
     private readonly brandName: string,
     private readonly scheduleAlarm: ScheduleAlarmFn,
     private readonly adminIds: ReadonlySet<number> = new Set(),
+    private readonly requiredChannels: readonly RequiredChannel[] = DEFAULT_REQUIRED_CHANNELS,
   ) {}
 
   async handleUpdate(update: TgUpdate): Promise<void> {
@@ -232,16 +294,143 @@ export class BotEngine {
     }
   }
 
+  // --- Mandatory Channel Subscription Gate ---
+
+  private channelsSignature(): string {
+    return this.requiredChannels.map((c) => c.chatId.toLowerCase()).join(",");
+  }
+
+  private async checkUserSubscriptions(
+    userId: number,
+    forceFresh = false,
+  ): Promise<{ allSubscribed: boolean; statuses: ChannelCheckStatus[] }> {
+    if (this.requiredChannels.length === 0) {
+      return { allSubscribed: true, statuses: [] };
+    }
+
+    const cacheKey = `sub_ok:${userId}`;
+    const sig = this.channelsSignature();
+
+    if (!forceFresh) {
+      const cached = this.storage.getMeta(cacheKey);
+      if (cached) {
+        const sepIdx = cached.indexOf("|");
+        if (sepIdx > 0) {
+          const ts = Number.parseInt(cached.slice(0, sepIdx), 10);
+          const cachedSig = cached.slice(sepIdx + 1);
+          if (cachedSig === sig && Number.isFinite(ts) && Date.now() - ts < SUB_CACHE_TTL_MS) {
+            return {
+              allSubscribed: true,
+              statuses: this.requiredChannels.map((channel) => ({ channel, subscribed: true })),
+            };
+          }
+        }
+      }
+    }
+
+    const statuses: ChannelCheckStatus[] = await Promise.all(
+      this.requiredChannels.map(async (channel) => {
+        try {
+          const member = await this.tg.getChatMember(channel.chatId, userId);
+          return { channel, subscribed: isChatMemberSubscribed(member) };
+        } catch (err) {
+          const msg = err instanceof TelegramApiError ? err.description : String(err);
+          console.warn("getChatMember failed for", channel.chatId, msg);
+          return { channel, subscribed: false, error: msg };
+        }
+      }),
+    );
+
+    const allSubscribed = statuses.every((s) => s.subscribed);
+    if (allSubscribed) {
+      this.storage.setMeta(cacheKey, `${Date.now()}|${sig}`);
+    } else {
+      this.storage.deleteMeta(cacheKey);
+    }
+
+    return { allSubscribed, statuses };
+  }
+
+  private buildAdminSubErrorHint(userId: number, statuses: ChannelCheckStatus[]): string | null {
+    if (!this.adminIds.has(userId)) return null;
+    const errored = statuses.filter((s) => Boolean(s.error));
+    if (errored.length === 0) return null;
+    const lines = errored.map(
+      (s) =>
+        `• <code>${escapeHtml(s.channel.chatId)}</code>: <code>${escapeHtml(s.error!.slice(0, 140))}</code>`,
+    );
+    lines.push(
+      "Добавь бота администратором в указанные каналы (достаточно минимальных прав), иначе Telegram не позволяет проверять подписки.",
+    );
+    return lines.join("\n");
+  }
+
+  private async cbCheckSubscription(cb: TgCallbackQuery): Promise<void> {
+    const uid = cb.from.id;
+    const msg = cb.message;
+    const sub = await this.checkUserSubscriptions(uid, true);
+
+    if (!sub.allSubscribed) {
+      const adminHint = this.buildAdminSubErrorHint(uid, sub.statuses);
+      if (msg) {
+        await this.bannerNav.editOrSendScreen(
+          msg,
+          "home",
+          subscriptionGateCaption(this.brandName, sub.statuses, adminHint),
+          subscriptionGateKb(sub.statuses),
+        );
+      }
+      const missing = sub.statuses.filter((s) => !s.subscribed).map((s) => s.channel.title);
+      const alertText =
+        missing.length === 1
+          ? `Осталось подписаться на: ${missing[0]}`
+          : "Подпишись на оба канала и нажми «Проверить подписку» ещё раз!";
+      await this.tg.answerCallbackQuery(cb.id, alertText, true);
+      return;
+    }
+
+    this.storage.clearFsm(uid);
+    const user = this.storage.ensureUser(uid, cb.from.username ?? null, cb.from.first_name ?? "");
+    if (msg) {
+      await this.bannerNav.editOrSendScreen(
+        msg,
+        "home",
+        mainMenuCaption(user, this.brandName),
+        mainMenuKb(),
+      );
+    }
+    await this.tg.answerCallbackQuery(cb.id, "Подписка подтверждена! Добро пожаловать");
+  }
+
   // --- Messages & Commands ---
 
   private async onMessage(message: TgMessage): Promise<void> {
     if (!message.from) return;
     const uid = message.from.id;
     const text = message.text?.trim() ?? "";
+    const cmd = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
+
+    // Always allow admins to inspect stats/diagnostics even before channel admin rights are configured
+    if ((cmd === "/admin" || cmd === "/stats") && this.adminIds.has(uid)) {
+      await this.cmdAdminStats(message);
+      return;
+    }
+
+    // Require subscriptions to all mandatory channels before any bot usage
+    const sub = await this.checkUserSubscriptions(uid, cmd === "/start");
+    if (!sub.allSubscribed) {
+      const adminHint = this.buildAdminSubErrorHint(uid, sub.statuses);
+      await this.bannerNav.sendScreen(
+        message.chat.id,
+        "home",
+        subscriptionGateCaption(this.brandName, sub.statuses, adminHint),
+        subscriptionGateKb(sub.statuses),
+      );
+      return;
+    }
 
     // Parse slash command (handles /cmd@botname)
-    if (text.startsWith("/")) {
-      const cmd = text.split(/\s+/)[0].split("@")[0].toLowerCase();
+    if (cmd) {
       if (cmd === "/start" || cmd === "/menu" || cmd === "/cancel") {
         await this.cmdStart(message, cmd === "/start");
         return;
@@ -398,6 +587,10 @@ export class BotEngine {
       return;
     }
     const s = this.storage.getGlobalStats();
+    const channelsSummary =
+      this.requiredChannels.length > 0
+        ? this.requiredChannels.map((c) => escapeHtml(c.chatId)).join(", ")
+        : "выключены";
     await this.tg.sendMessage({
       chatId: message.chat.id,
       text:
@@ -408,7 +601,8 @@ export class BotEngine {
         `${E.PUZZLE.html()} Пазлов собрано: <b>${s.puzzlesTotal}</b>\n` +
         `${E.SMILE_SPARKLE.html()} Эмодзи создано: <b>${s.emojisTotal}</b>\n` +
         `${E.STICKER.html()} Стикеров сделано: <b>${s.stickersTotal}</b>\n` +
-        `${E.STOPWATCH.html()} Активных задач: <b>${s.activeJobs}</b>` +
+        `${E.STOPWATCH.html()} Активных задач: <b>${s.activeJobs}</b>\n` +
+        `${E.SHIELD_CHECK.html()} Обязательные каналы: <b>${channelsSummary}</b>` +
         `</blockquote>`,
       replyMarkup: backToMenuKb(),
     });
@@ -503,6 +697,26 @@ export class BotEngine {
     const data = cb.data ?? "";
     const uid = cb.from.id;
     const msg = cb.message;
+
+    if (data === "sub:check") {
+      await this.cbCheckSubscription(cb);
+      return;
+    }
+
+    const sub = await this.checkUserSubscriptions(uid, false);
+    if (!sub.allSubscribed) {
+      const adminHint = this.buildAdminSubErrorHint(uid, sub.statuses);
+      if (msg) {
+        await this.bannerNav.editOrSendScreen(
+          msg,
+          "home",
+          subscriptionGateCaption(this.brandName, sub.statuses, adminHint),
+          subscriptionGateKb(sub.statuses),
+        );
+      }
+      await this.tg.answerCallbackQuery(cb.id, "Сначала подпишись на оба канала!", true);
+      return;
+    }
 
     if (data === "nav:home") {
       this.storage.clearFsm(uid);

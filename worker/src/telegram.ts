@@ -4,6 +4,7 @@ import { stripKeyboardExtras } from "./keyboards.ts";
 import type {
   InlineKeyboardMarkup,
   InputSticker,
+  TgChatMember,
   TgMessage,
   TgSticker,
   TgUser,
@@ -521,5 +522,16 @@ export class TelegramClient {
 
   async deleteStickerSet(name: string): Promise<boolean> {
     return this.call<boolean>("deleteStickerSet", { name });
+  }
+
+  async getChatMember(chatId: string | number, userId: number): Promise<TgChatMember> {
+    return this.call<TgChatMember>(
+      "getChatMember",
+      {
+        chat_id: chatId,
+        user_id: userId,
+      },
+      1,
+    );
   }
 }
