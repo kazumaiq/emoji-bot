@@ -117,6 +117,12 @@ export class EmojiBotContainer extends DurableObject<Env> {
       this.tgClient = new TelegramClient(token);
       this.lastToken = token;
       const brand = (this.env.BRAND_NAME || "EmojiStudio").trim() || "EmojiStudio";
+      const adminIds = new Set(
+        (this.env.ADMIN_IDS || "")
+          .split(",")
+          .map((s) => Number.parseInt(s.trim(), 10))
+          .filter((n) => Number.isFinite(n) && n > 0),
+      );
       const nav = new BannerNav(this.tgClient, this.storageRepo, this.env.ASSETS, brand);
       this.botEngine = new BotEngine(
         this.tgClient,
@@ -129,6 +135,7 @@ export class EmojiBotContainer extends DurableObject<Env> {
             await this.ctx.storage.setAlarm(Date.now() + 25);
           }
         },
+        adminIds,
       );
     }
 

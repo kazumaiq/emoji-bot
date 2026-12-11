@@ -26,6 +26,7 @@
   },
   "vars": {
     "BRAND_NAME": "EmojiStudio",
-    "WEBHOOK_PATH": "/webhook"
+    "WEBHOOK_PATH": "/webhook",
+    "ADMIN_IDS": "881379104"
   }
 }

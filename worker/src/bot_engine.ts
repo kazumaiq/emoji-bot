@@ -98,6 +98,7 @@ export class BotEngine {
     private readonly bannerNav: BannerNav,
     private readonly brandName: string,
     private readonly scheduleAlarm: ScheduleAlarmFn,
+    private readonly adminIds: ReadonlySet<number> = new Set(),
   ) {}
 
   async handleUpdate(update: TgUpdate): Promise<void> {
@@ -269,6 +270,10 @@ export class BotEngine {
         await this.cmdHelp(message);
         return;
       }
+      if (cmd === "/admin" || cmd === "/stats") {
+        await this.cmdAdminStats(message);
+        return;
+      }
     }
 
     const fsm = this.storage.getFsm(uid);
@@ -385,6 +390,28 @@ export class BotEngine {
       infoCaption(this.brandName),
       backToMenuKb(),
     );
+  }
+
+  private async cmdAdminStats(message: TgMessage): Promise<void> {
+    const uid = message.from!.id;
+    if (!this.adminIds.has(uid)) {
+      return;
+    }
+    const s = this.storage.getGlobalStats();
+    await this.tg.sendMessage({
+      chatId: message.chat.id,
+      text:
+        `${E.STATS.html()} <b>Админ-статистика ${escapeHtml(this.brandName)}</b>\n\n` +
+        `<blockquote>` +
+        `${E.BOT.html()} Пользователей: <b>${s.usersTotal}</b>\n` +
+        `${E.CARDS_STACK.html()} Паков всего: <b>${s.packsTotal}</b>\n` +
+        `${E.PUZZLE.html()} Пазлов собрано: <b>${s.puzzlesTotal}</b>\n` +
+        `${E.SMILE_SPARKLE.html()} Эмодзи создано: <b>${s.emojisTotal}</b>\n` +
+        `${E.STICKER.html()} Стикеров сделано: <b>${s.stickersTotal}</b>\n` +
+        `${E.STOPWATCH.html()} Активных задач: <b>${s.activeJobs}</b>` +
+        `</blockquote>`,
+      replyMarkup: backToMenuKb(),
+    });
   }
 
   private async cmdPuzzle(message: TgMessage): Promise<void> {

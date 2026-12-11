@@ -225,6 +225,37 @@ export class BotStorage {
     );
   }
 
+  getGlobalStats(): {
+    usersTotal: number;
+    packsTotal: number;
+    puzzlesTotal: number;
+    emojisTotal: number;
+    stickersTotal: number;
+    activeJobs: number;
+  } {
+    const uRows = this.sql
+      .exec(
+        `SELECT
+           COUNT(*) AS users_total,
+           COALESCE(SUM(puzzles_count), 0) AS puzzles_total,
+           COALESCE(SUM(emojis_count), 0) AS emojis_total,
+           COALESCE(SUM(stickers_count), 0) AS stickers_total
+         FROM users`,
+      )
+      .toArray();
+    const pRows = this.sql.exec("SELECT COUNT(*) AS cnt FROM packs").toArray();
+    const jRows = this.sql.exec("SELECT COUNT(*) AS cnt FROM jobs").toArray();
+    const u = uRows[0] ?? {};
+    return {
+      usersTotal: Number(u.users_total ?? 0),
+      packsTotal: Number(pRows[0]?.cnt ?? 0),
+      puzzlesTotal: Number(u.puzzles_total ?? 0),
+      emojisTotal: Number(u.emojis_total ?? 0),
+      stickersTotal: Number(u.stickers_total ?? 0),
+      activeJobs: Number(jRows[0]?.cnt ?? 0),
+    };
+  }
+
   // --- Packs ---
 
   private rowToPack(row: Record<string, SqlStorageValue>): PackRecord {
