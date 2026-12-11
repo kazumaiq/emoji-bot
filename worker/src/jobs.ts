@@ -13,7 +13,7 @@ import {
 } from "./image_engine.ts";
 import { emojiDoneKb, puzzleDoneKb, stickerDoneKb } from "./keyboards.ts";
 import type { BotStorage } from "./storage.ts";
-import type { TelegramClient } from "./telegram.ts";
+import { TelegramApiError, type TelegramClient } from "./telegram.ts";
 import {
   buildPuzzleHtml,
   emojiDoneCaption,
@@ -22,7 +22,13 @@ import {
   renderProgressBar,
   stickerDoneCaption,
 } from "./texts.ts";
-import { normalizeSeamMode, type BuildJob, type InputSticker, type RgbaImage } from "./types.ts";
+import {
+  normalizeSeamMode,
+  type BuildJob,
+  type InlineKeyboardMarkup,
+  type InputSticker,
+  type RgbaImage,
+} from "./types.ts";
 
 export const MAX_INITIAL_STICKERS = 50;
 export const MAX_EMOJI_PACK_ITEMS = 200;
@@ -32,6 +38,8 @@ const PUZZLE_UPLOAD_BATCH = 6; // 6 concurrent connections = exact Cloudflare Wo
 const EMOJI_UPLOAD_BATCH = 3;
 const STICKER_UPLOAD_BATCH = 2;
 const APPEND_BATCH = 8;
+const BROADCAST_BATCH_SIZE = 15;
+const BROADCAST_SLICE_DELAY_MS = 850;
 
 export function generatePackShortName(prefix: string, botUsername: string): string {
   const cleanBot = botUsername.toLowerCase().replace(/[^a-z0-9_]/g, "");
@@ -101,21 +109,24 @@ async function failJob(
   storage.deleteJob(job.id);
 }
 
-/** Execute one bounded alarm slice for the next queued job. Returns true if more work remains. */
+/** Execute one bounded alarm slice for the next queued job.
+ *  Returns delay in ms until the next alarm slice, or null when the job queue is idle. */
 export async function processNextJobStep(
   tg: TelegramClient,
   storage: BotStorage,
-): Promise<boolean> {
+): Promise<number | null> {
   const job = storage.getNextJob();
-  if (!job) return false;
+  if (!job) return null;
 
   try {
     if (job.kind === "puzzle") {
       await stepPuzzleJob(tg, storage, job);
     } else if (job.kind === "emoji") {
       await stepEmojiJob(tg, storage, job);
-    } else {
+    } else if (job.kind === "sticker") {
       await stepStickerJob(tg, storage, job);
+    } else if (job.kind === "broadcast") {
+      await stepBroadcastJob(tg, storage, job);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -124,11 +135,15 @@ export async function processNextJobStep(
       tg,
       storage,
       job,
-      `Не удалось завершить сборку: <code>${escapeHtml(msg)}</code>\nПопробуй повторить или уменьшить размер.`,
+      job.kind === "broadcast"
+        ? `Рассылка прервана ошибкой: <code>${escapeHtml(msg)}</code>`
+        : `Не удалось завершить сборку: <code>${escapeHtml(msg)}</code>\nПопробуй повторить или уменьшить размер.`,
     );
   }
 
-  return storage.getNextJob() !== null;
+  const nextJob = storage.getNextJob();
+  if (!nextJob) return null;
+  return nextJob.kind === "broadcast" ? BROADCAST_SLICE_DELAY_MS : 25;
 }
 
 async function stepPuzzleJob(
@@ -602,4 +617,169 @@ async function stepStickerJob(
     text: stickerDoneCaption(pack, total, createdNew),
     replyMarkup: stickerDoneKb(pack),
   });
+}
+
+function isBlockedDeliveryError(err: unknown): boolean {
+  if (!(err instanceof TelegramApiError)) return false;
+  if (err.statusCode === 403) return true;
+  const d = err.description.toLowerCase();
+  return (
+    d.includes("bot was blocked") ||
+    d.includes("user is deactivated") ||
+    d.includes("chat not found") ||
+    d.includes("can't initiate conversation") ||
+    d.includes("forbidden")
+  );
+}
+
+async function stepBroadcastJob(
+  tg: TelegramClient,
+  storage: BotStorage,
+  job: BuildJob,
+): Promise<void> {
+  const fromChatId = job.broadcastFromChatId ?? job.chatId;
+  const messageId = job.broadcastMessageId;
+  if (!messageId) {
+    storage.deleteJob(job.id);
+    return;
+  }
+
+  const cursor = job.broadcastCursorUserId ?? 0;
+  const batch = storage.listUserIdsAfter(cursor, BROADCAST_BATCH_SIZE);
+  const total = Math.max(1, job.broadcastTotal ?? job.totalItems ?? 1);
+  let sent = job.broadcastSent ?? 0;
+  let blocked = job.broadcastBlocked ?? 0;
+  let failed = job.broadcastFailed ?? 0;
+
+  const replyMarkup: InlineKeyboardMarkup | undefined =
+    job.broadcastButtonText && job.broadcastButtonUrl
+      ? {
+          inline_keyboard: [[{ text: job.broadcastButtonText, url: job.broadcastButtonUrl }]],
+        }
+      : undefined;
+
+  if (batch.length === 0) {
+    storage.deleteJob(job.id);
+    const doneText = [
+      `${E.CONFETTI.html()} <b>Рассылка завершена!</b>`,
+      "",
+      `<blockquote>${E.CHECK.html()} Доставлено: <b>${sent}</b>`,
+      `${E.CROSS.html()} Заблокировали / удалены: <b>${blocked}</b>`,
+      `${E.WARNING.html()} Ошибок отправки: <b>${failed}</b>`,
+      `${E.STATS.html()} Обработано: <b>${sent + blocked + failed}</b> из <b>${total}</b></blockquote>`,
+    ].join("\n");
+    const doneKb: InlineKeyboardMarkup = {
+      inline_keyboard: [
+        [{ text: "В админ-панель", callback_data: "adm:home", style: "primary" }],
+      ],
+    };
+    if (job.progressMessageId) {
+      try {
+        await tg.editMessageText({
+          chatId: job.chatId,
+          messageId: job.progressMessageId,
+          text: doneText,
+          replyMarkup: doneKb,
+        });
+        return;
+      } catch {
+        // Fall through to sendMessage
+      }
+    }
+    await tg.sendMessage({ chatId: job.chatId, text: doneText, replyMarkup: doneKb });
+    return;
+  }
+
+  // Send in gentle 5-way sub-chunks to stay below Cloudflare Workers 6-connection cap & Telegram 30/s limit
+  for (let i = 0; i < batch.length; i += 5) {
+    const chunk = batch.slice(i, i + 5);
+    const results = await Promise.allSettled(
+      chunk.map((targetUserId) =>
+        tg.copyMessage({
+          chatId: targetUserId,
+          fromChatId,
+          messageId,
+          replyMarkup,
+        }),
+      ),
+    );
+    for (const r of results) {
+      if (r.status === "fulfilled") {
+        sent++;
+      } else if (isBlockedDeliveryError(r.reason)) {
+        blocked++;
+      } else {
+        failed++;
+      }
+    }
+  }
+
+  job.broadcastCursorUserId = batch[batch.length - 1];
+  job.broadcastSent = sent;
+  job.broadcastBlocked = blocked;
+  job.broadcastFailed = failed;
+  job.processedCount = sent + blocked + failed;
+
+  const hasMoreUsers = storage.listUserIdsAfter(job.broadcastCursorUserId, 1).length > 0;
+  if (!hasMoreUsers) {
+    storage.deleteJob(job.id);
+    const doneText = [
+      `${E.CONFETTI.html()} <b>Рассылка завершена!</b>`,
+      "",
+      `<blockquote>${E.CHECK.html()} Доставлено: <b>${sent}</b>`,
+      `${E.CROSS.html()} Заблокировали / удалены: <b>${blocked}</b>`,
+      `${E.WARNING.html()} Ошибок отправки: <b>${failed}</b>`,
+      `${E.STATS.html()} Обработано: <b>${sent + blocked + failed}</b> из <b>${Math.max(total, sent + blocked + failed)}</b></blockquote>`,
+    ].join("\n");
+    const doneKb: InlineKeyboardMarkup = {
+      inline_keyboard: [
+        [{ text: "В админ-панель", callback_data: "adm:home", style: "primary" }],
+      ],
+    };
+    if (job.progressMessageId) {
+      try {
+        await tg.editMessageText({
+          chatId: job.chatId,
+          messageId: job.progressMessageId,
+          text: doneText,
+          replyMarkup: doneKb,
+        });
+        return;
+      } catch {
+        // Fall through to sendMessage
+      }
+    }
+    await tg.sendMessage({ chatId: job.chatId, text: doneText, replyMarkup: doneKb });
+    return;
+  }
+
+  storage.saveJob(job);
+
+  if (job.progressMessageId) {
+    const processed = sent + blocked + failed;
+    const pct = Math.min(100, Math.round((processed * 100) / Math.max(total, processed)));
+    const bar = renderProgressBar(processed, Math.max(total, processed), 10);
+    const spinner = (processed % 2 === 0 ? E.LOADING : E.LOADING_ALT).html();
+    const text = [
+      `${spinner} <b>Идёт рассылка...</b> ${processed}/${Math.max(total, processed)}`,
+      `<code>${bar}</code> ${pct}%`,
+      "",
+      `<blockquote>${E.CHECK.html()} Доставлено: <b>${sent}</b>  •  ${E.CROSS.html()} Блок: <b>${blocked}</b>  •  ${E.WARNING.html()} Ошибки: <b>${failed}</b></blockquote>`,
+    ].join("\n");
+    const stopKb: InlineKeyboardMarkup = {
+      inline_keyboard: [
+        [{ text: "Остановить рассылку", callback_data: "adm:bcast:stop", style: "danger" }],
+      ],
+    };
+    try {
+      await tg.editMessageText({
+        chatId: job.chatId,
+        messageId: job.progressMessageId,
+        text,
+        replyMarkup: stopKb,
+      });
+    } catch {
+      // ignore transient edit error
+    }
+  }
 }

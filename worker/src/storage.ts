@@ -4,8 +4,12 @@ import {
   normalizeSeamMode,
   type BuildJob,
   type FsmRecord,
+  type ImageInfo,
   type PackRecord,
   type PackType,
+  type PendingAlbum,
+  type PendingAlbumKind,
+  type RequiredChannel,
   type UserProfile,
 } from "./types.ts";
 
@@ -108,6 +112,17 @@ export class BotStorage {
       CREATE TABLE IF NOT EXISTS seen_updates (
         update_id INTEGER PRIMARY KEY,
         seen_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS pending_albums (
+        user_id INTEGER PRIMARY KEY,
+        chat_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        media_group_id TEXT NOT NULL,
+        panel_message_id INTEGER,
+        file_ids_json TEXT NOT NULL DEFAULT '[]',
+        first_info_json TEXT,
+        flush_at INTEGER NOT NULL
       );
     `);
 
@@ -239,33 +254,116 @@ export class BotStorage {
 
   getGlobalStats(): {
     usersTotal: number;
+    usersLast24h: number;
+    usersLast7d: number;
     packsTotal: number;
     puzzlesTotal: number;
     emojisTotal: number;
     stickersTotal: number;
     activeJobs: number;
+    hasActiveBroadcast: boolean;
   } {
+    const now = Date.now();
+    const since24h = new Date(now - 24 * 60 * 60 * 1000).toISOString();
+    const since7d = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
     const uRows = this.sql
       .exec(
         `SELECT
            COUNT(*) AS users_total,
+           COALESCE(SUM(CASE WHEN joined_at >= ? THEN 1 ELSE 0 END), 0) AS users_24h,
+           COALESCE(SUM(CASE WHEN joined_at >= ? THEN 1 ELSE 0 END), 0) AS users_7d,
            COALESCE(SUM(puzzles_count), 0) AS puzzles_total,
            COALESCE(SUM(emojis_count), 0) AS emojis_total,
            COALESCE(SUM(stickers_count), 0) AS stickers_total
          FROM users`,
+        since24h,
+        since7d,
       )
       .toArray();
     const pRows = this.sql.exec("SELECT COUNT(*) AS cnt FROM packs").toArray();
-    const jRows = this.sql.exec("SELECT COUNT(*) AS cnt FROM jobs").toArray();
+    const jRows = this.sql.exec("SELECT job_json FROM jobs").toArray();
+    let hasActiveBroadcast = false;
+    for (const r of jRows) {
+      try {
+        const j = JSON.parse(String(r.job_json)) as BuildJob;
+        if (j.kind === "broadcast") hasActiveBroadcast = true;
+      } catch {
+        // ignore
+      }
+    }
     const u = uRows[0] ?? {};
     return {
       usersTotal: Number(u.users_total ?? 0),
+      usersLast24h: Number(u.users_24h ?? 0),
+      usersLast7d: Number(u.users_7d ?? 0),
       packsTotal: Number(pRows[0]?.cnt ?? 0),
       puzzlesTotal: Number(u.puzzles_total ?? 0),
       emojisTotal: Number(u.emojis_total ?? 0),
       stickersTotal: Number(u.stickers_total ?? 0),
-      activeJobs: Number(jRows[0]?.cnt ?? 0),
+      activeJobs: jRows.length,
+      hasActiveBroadcast,
     };
+  }
+
+  listUserIdsAfter(lastUserId: number, limit: number): number[] {
+    const rows = this.sql
+      .exec(
+        "SELECT user_id FROM users WHERE user_id > ? ORDER BY user_id ASC LIMIT ?",
+        lastUserId,
+        limit,
+      )
+      .toArray();
+    return rows.map((r) => Number(r.user_id));
+  }
+
+  // --- Dynamic mandatory subscription channels (sponsors / ОП) ---
+
+  getDynamicRequiredChannels(fallback: readonly RequiredChannel[]): {
+    enabled: boolean;
+    channels: RequiredChannel[];
+    isCustom: boolean;
+  } {
+    const enabled = this.getMeta("req_channels_enabled") !== "0";
+    const raw = this.getMeta("req_channels_json");
+    if (raw !== null) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const valid: RequiredChannel[] = [];
+          for (const item of parsed) {
+            if (
+              item &&
+              typeof item === "object" &&
+              typeof (item as RequiredChannel).chatId === "string" &&
+              typeof (item as RequiredChannel).url === "string"
+            ) {
+              valid.push({
+                chatId: (item as RequiredChannel).chatId,
+                title: String((item as RequiredChannel).title || (item as RequiredChannel).chatId),
+                url: (item as RequiredChannel).url,
+              });
+            }
+          }
+          return { enabled, channels: valid, isCustom: true };
+        }
+      } catch {
+        // Fall through to default env channels if JSON was corrupted
+      }
+    }
+    return { enabled, channels: [...fallback], isCustom: false };
+  }
+
+  setDynamicRequiredChannels(channels: RequiredChannel[]): void {
+    this.setMeta("req_channels_json", JSON.stringify(channels));
+  }
+
+  setRequiredChannelsEnabled(enabled: boolean): void {
+    this.setMeta("req_channels_enabled", enabled ? "1" : "0");
+  }
+
+  resetDynamicRequiredChannels(): void {
+    this.deleteMeta("req_channels_json");
+    this.setMeta("req_channels_enabled", "1");
   }
 
   // --- Packs ---
@@ -508,6 +606,127 @@ export class BotStorage {
     this.sql.exec("DELETE FROM upload_queue WHERE user_id = ? AND prefix = ?", userId, prefix);
   }
 
+  // --- Pending media_group album debounce ---
+
+  private rowToPendingAlbum(row: Record<string, SqlStorageValue>): PendingAlbum {
+    let fileIds: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.file_ids_json ?? "[]"));
+      if (Array.isArray(parsed)) fileIds = parsed.map(String);
+    } catch {
+      fileIds = [];
+    }
+    let firstInfo: ImageInfo | null = null;
+    if (row.first_info_json != null) {
+      try {
+        const parsed = JSON.parse(String(row.first_info_json));
+        if (parsed && typeof parsed === "object") firstInfo = parsed as ImageInfo;
+      } catch {
+        firstInfo = null;
+      }
+    }
+    return {
+      userId: Number(row.user_id),
+      chatId: Number(row.chat_id),
+      kind: String(row.kind) as PendingAlbumKind,
+      mediaGroupId: String(row.media_group_id),
+      panelMessageId: row.panel_message_id != null ? Number(row.panel_message_id) : null,
+      fileIds,
+      firstInfo,
+      flushAt: Number(row.flush_at),
+    };
+  }
+
+  upsertPendingAlbum(params: {
+    userId: number;
+    chatId: number;
+    kind: PendingAlbumKind;
+    mediaGroupId: string;
+    panelMessageId?: number | null;
+    fileId: string;
+    firstInfo?: ImageInfo | null;
+    flushAt: number;
+    maxItems?: number;
+  }): PendingAlbum {
+    const existingRows = this.sql
+      .exec("SELECT * FROM pending_albums WHERE user_id = ?", params.userId)
+      .toArray();
+    let fileIds: string[] = [params.fileId];
+    let firstInfo: ImageInfo | null = params.firstInfo ?? null;
+    let panelMessageId: number | null = params.panelMessageId ?? null;
+
+    if (existingRows.length > 0) {
+      const prev = this.rowToPendingAlbum(existingRows[0]);
+      if (prev.mediaGroupId === params.mediaGroupId && prev.kind === params.kind) {
+        fileIds = [...prev.fileIds];
+        if (!fileIds.includes(params.fileId) && (!params.maxItems || fileIds.length < params.maxItems)) {
+          fileIds.push(params.fileId);
+        }
+        if (prev.firstInfo) firstInfo = prev.firstInfo;
+        if (panelMessageId === null && prev.panelMessageId !== null) {
+          panelMessageId = prev.panelMessageId;
+        }
+      }
+    }
+
+    this.sql.exec(
+      `INSERT INTO pending_albums (
+         user_id, chat_id, kind, media_group_id, panel_message_id, file_ids_json, first_info_json, flush_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         chat_id = excluded.chat_id,
+         kind = excluded.kind,
+         media_group_id = excluded.media_group_id,
+         panel_message_id = excluded.panel_message_id,
+         file_ids_json = excluded.file_ids_json,
+         first_info_json = excluded.first_info_json,
+         flush_at = excluded.flush_at`,
+      params.userId,
+      params.chatId,
+      params.kind,
+      params.mediaGroupId,
+      panelMessageId,
+      JSON.stringify(fileIds),
+      firstInfo ? JSON.stringify(firstInfo) : null,
+      params.flushAt,
+    );
+
+    return {
+      userId: params.userId,
+      chatId: params.chatId,
+      kind: params.kind,
+      mediaGroupId: params.mediaGroupId,
+      panelMessageId,
+      fileIds,
+      firstInfo,
+      flushAt: params.flushAt,
+    };
+  }
+
+  popDuePendingAlbums(nowMs: number): PendingAlbum[] {
+    const rows = this.sql
+      .exec("SELECT * FROM pending_albums WHERE flush_at <= ? ORDER BY flush_at ASC", nowMs)
+      .toArray();
+    if (rows.length === 0) return [];
+    const albums = rows.map((r) => this.rowToPendingAlbum(r));
+    for (const album of albums) {
+      this.sql.exec("DELETE FROM pending_albums WHERE user_id = ?", album.userId);
+    }
+    return albums;
+  }
+
+  getNextPendingAlbumFlushAt(): number | null {
+    const rows = this.sql
+      .exec("SELECT MIN(flush_at) AS next_at FROM pending_albums")
+      .toArray();
+    if (rows.length === 0 || rows[0].next_at == null) return null;
+    return Number(rows[0].next_at);
+  }
+
+  clearPendingAlbum(userId: number): void {
+    this.sql.exec("DELETE FROM pending_albums WHERE user_id = ?", userId);
+  }
+
   // --- Background Alarm Jobs ---
 
   saveJob(job: BuildJob): void {
@@ -520,12 +739,23 @@ export class BotStorage {
     );
   }
 
+  /** Prefer interactive user build jobs before background broadcasts so users never wait. */
   getNextJob(): BuildJob | null {
     const rows = this.sql
-      .exec("SELECT job_json FROM jobs ORDER BY created_at ASC LIMIT 1")
+      .exec("SELECT job_json FROM jobs ORDER BY created_at ASC")
       .toArray();
     if (rows.length === 0) return null;
-    return JSON.parse(String(rows[0].job_json)) as BuildJob;
+    let fallbackBroadcast: BuildJob | null = null;
+    for (const row of rows) {
+      try {
+        const job = JSON.parse(String(row.job_json)) as BuildJob;
+        if (job.kind !== "broadcast") return job;
+        if (!fallbackBroadcast) fallbackBroadcast = job;
+      } catch {
+        // ignore corrupted row
+      }
+    }
+    return fallbackBroadcast;
   }
 
   hasActiveJobForUser(userId: number): boolean {
@@ -533,12 +763,42 @@ export class BotStorage {
     for (const r of rows) {
       try {
         const j = JSON.parse(String(r.job_json)) as BuildJob;
-        if (j.userId === userId) return true;
+        if (j.userId === userId && j.kind !== "broadcast") return true;
       } catch {
         // ignore
       }
     }
     return false;
+  }
+
+  getActiveBroadcastJob(): BuildJob | null {
+    const rows = this.sql.exec("SELECT job_json FROM jobs ORDER BY created_at ASC").toArray();
+    for (const r of rows) {
+      try {
+        const j = JSON.parse(String(r.job_json)) as BuildJob;
+        if (j.kind === "broadcast") return j;
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  }
+
+  cancelBroadcastJobs(): number {
+    const rows = this.sql.exec("SELECT id, job_json FROM jobs").toArray();
+    let count = 0;
+    for (const r of rows) {
+      try {
+        const j = JSON.parse(String(r.job_json)) as BuildJob;
+        if (j.kind === "broadcast") {
+          this.deleteJob(String(r.id));
+          count++;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return count;
   }
 
   deleteJob(jobId: string): void {

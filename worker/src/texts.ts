@@ -1,6 +1,7 @@
 /** Clean HTML message templates decorated with verified emoji.wivvi.net premium icons. */
 
 import { E, EFFECTS } from "./emojis.ts";
+import { BANNER_STYLES, type BannerStyleKey } from "./text_banner.ts";
 import {
   formatJoinedPretty,
   packGridLabel,
@@ -8,6 +9,7 @@ import {
   type FitMode,
   type ImageInfo,
   type PackRecord,
+  type RequiredChannel,
   type SeamMode,
   type UserProfile,
 } from "./types.ts";
@@ -410,20 +412,250 @@ export function infoCaption(brandName: string): string {
     `<blockquote>` +
     `${E.PUZZLE.html()} <b>Бесшовные пазлы</b> — нарезаем любую картинку на сетку ` +
     `от <code>2×2</code> до <code>10×10</code> (или твой формат <code>ШxВ</code>) ` +
-    `с алгоритмом анти-швов <i>edge-smearing</i>.\n` +
+    `с компенсацией строк iPhone/iOS и <i>edge-smearing</i>.\n` +
+    `${E.TEXT_SPARKLE.html()} <b>Текстовые эмодзи-баннеры</b> — красивые неоновые и VIP-плашки ` +
+    `из текста без фотошопа (<code>ПРАЙС</code>, <code>ОТЗЫВЫ</code>, <code>ПОДПИСАТЬСЯ</code>).\n` +
     `${E.SMILE_SPARKLE.html()} <b>Премиум эмодзи</b> — точный формат <code>100×100 px</code>, ` +
-    `сохранение прозрачности и поддержка адаптивного цвета.\n` +
+    `чистый приём целых альбомов, редактор пака и своя обложка.\n` +
     `${E.STICKER.html()} <b>Стикерпаки</b> — lossless <code>512 px</code> без потери качества, ` +
-    `белая контурная обводка, скругление и мягкая тень.` +
+    `обводка, скругление и мягкая тень.\n` +
+    `${E.SHARE.html()} <b>Инлайн-режим</b> — набери <code>@имя_бота</code> в любом чате или канале, ` +
+    `чтобы в 1 тап вставить готовый пазл или баннер.` +
     `</blockquote>\n\n` +
     `<blockquote expandable>` +
     `${E.IDEA.html()} <b>Советы для максимального качества:</b>\n` +
     `• Отправляй исходники <b>файлом (PNG / WebP)</b>, чтобы Telegram не сжимал картинку в JPEG.\n` +
     `• Для отправки кастомных эмодзи и пазлов в чаты/каналы нужен <b>Telegram Premium</b>, ` +
     `но видеть их будут абсолютно все пользователи!\n` +
-    `• Чтобы пазл идеально помещался на любом экране смартфона, рекомендуем ширину до <b>6–8</b> эмодзи.\n` +
-    `• Прозрачный фон сохраняется во всех трёх режимах автоматически.` +
+    `• В <b>Мои паки → Редактор пака</b> можно удалять отдельные стикеры/эмодзи, менять их порядок, теги и обложку пака.\n` +
+    `• Прозрачный фон сохраняется во всех режимах автоматически.` +
     `</blockquote>`
+  );
+}
+
+export function quickAlbumCaption(count: number, firstInfo?: ImageInfo | null): string {
+  const sizeLine = firstInfo
+    ? `\n${E.PHOTO.html()} Первое фото: <b>${firstInfo.width}×${firstInfo.height} px</b> (${escapeHtml(firstInfo.sourceFormat)})`
+    : "";
+  return (
+    `${E.FLASH.html()} <b>Получен альбом из ${count} картинок!</b>\n\n` +
+    `<blockquote>` +
+    `${E.CARDS_STACK.html()} Файлов в пачке: <b>${count}</b> шт.${sizeLine}` +
+    `</blockquote>\n` +
+    `${E.MAGIC_WAND.html()} Куда загрузить весь альбом?`
+  );
+}
+
+export function bannerPromptCaption(): string {
+  return (
+    `${E.TEXT_SPARKLE.html()} <b>Студия текстовых эмодзи-баннеров</b>\n\n` +
+    `Отправь текст для баннера (1 или 2 строки, до 22 символов в строке) — сделаю стильную плашку без фотошопа и сразу нарежу в премиум-эмодзи!\n\n` +
+    `<blockquote>` +
+    `${E.SPARKLES.html()} Примеры:\n` +
+    `• <code>ПРАЙС</code>\n` +
+    `• <code>ПОДПИСАТЬСЯ</code>\n` +
+    `• <code>ОТЗЫВЫ ★</code>\n` +
+    `• <code>VIP КАНАЛ</code> (с переносом строки: 2 строки!)` +
+    `</blockquote>`
+  );
+}
+
+export function bannerStudioCaption(params: {
+  text: string;
+  style: BannerStyleKey;
+  cols: number;
+  rows: number;
+  seamMode: SeamMode;
+  customTitle?: string | null;
+}): string {
+  const preset = BANNER_STYLES[params.style] ?? BANNER_STYLES.neon_purple;
+  const total = params.cols * params.rows;
+  const previewText = escapeHtml(params.text.replace(/\n/g, " / "));
+  const titleLine = params.customTitle
+    ? `\n${E.PENCIL.html()} Название пака: <b>${escapeHtml(params.customTitle)}</b>`
+    : "";
+  const seamLine =
+    params.rows > 1
+      ? `\n${E.SHAPES.html()} Швы: <b>${
+          params.seamMode === "ios_fix"
+            ? "iPhone / iOS"
+            : params.seamMode === "seamless"
+              ? "ПК / Android"
+              : "Отступ 3px"
+        }</b>`
+      : "";
+  return (
+    `${E.TEXT_SPARKLE.html()} <b>Конструктор эмодзи-баннера</b>\n\n` +
+    `<blockquote>` +
+    `${E.MSG_SPARKLE.html()} Текст: <b>${previewText}</b>\n` +
+    `${E.BRUSH_SPARKLE.html()} Стиль: <b>${escapeHtml(preset.title)}</b>\n` +
+    `${E.GRID.html()} Сетка: <b>${params.cols}×${params.rows}</b> (<b>${total}</b> эмодзи)` +
+    `${seamLine}${titleLine}` +
+    `</blockquote>\n` +
+    `${E.TOGGLES.html()} Переключай стиль или ширину ниже — превью обновится мгновенно.`
+  );
+}
+
+export function packEditorCaption(params: {
+  pack: PackRecord;
+  total: number;
+  page: number;
+  totalPages: number;
+  previewEmojiItems?: Array<{ index: number; emojiId?: string; fallback: string }>;
+}): string {
+  const { pack, total, page, totalPages, previewEmojiItems } = params;
+  const unit = pack.pack_type === "sticker" ? "стикеров" : "эмодзи";
+  let previewLine = "";
+  if (pack.pack_type !== "sticker" && previewEmojiItems && previewEmojiItems.length > 0) {
+    const rendered = previewEmojiItems
+      .map((item) =>
+        item.emojiId
+          ? `<tg-emoji emoji-id="${item.emojiId}">${escapeHtml(item.fallback || "⭐")}</tg-emoji>`
+          : escapeHtml(item.fallback || "⭐"),
+      )
+      .join(" ");
+    previewLine = `\n${E.SPARKLES.html()} На странице: ${rendered}`;
+  }
+  return (
+    `${E.SLIDERS.html()} <b>Редактор пака: ${escapeHtml(pack.title)}</b>\n\n` +
+    `<blockquote>` +
+    `${E.CARDS_STACK.html()} Элементов в Telegram: <b>${total}</b> ${unit}\n` +
+    `${E.LIST.html()} Страница: <b>${page + 1}/${totalPages}</b>` +
+    `${previewLine}` +
+    `</blockquote>\n` +
+    `${E.EYE.html()} Нажми на номер элемента ниже, чтобы подвинуть его, сменить эмодзи-тег или удалить.`
+  );
+}
+
+export function packItemDetailCaption(params: {
+  pack: PackRecord;
+  index: number;
+  total: number;
+  emoji: string;
+  customEmojiId?: string;
+}): string {
+  const { pack, index, total, emoji, customEmojiId } = params;
+  const label = pack.pack_type === "sticker" ? "Стикер" : "Эмодзи";
+  const preview =
+    customEmojiId && pack.pack_type !== "sticker"
+      ? `<tg-emoji emoji-id="${customEmojiId}">${escapeHtml(emoji || "⭐")}</tg-emoji> `
+      : "";
+  return (
+    `${E.EDIT.html()} <b>${label} #${index + 1} из ${total}</b>\n\n` +
+    `<blockquote>` +
+    `${E.FOLDER.html()} Пак: <b>${escapeHtml(pack.title)}</b>\n` +
+    `${E.TAG.html()} Тег: ${preview}<b>${escapeHtml(emoji || "⭐")}</b>\n` +
+    `${E.LIST.html()} Позиция в паке: <b>#${index + 1}</b>` +
+    `</blockquote>\n` +
+    `${E.TOGGLES.html()} Выбери действие для этого элемента:`
+  );
+}
+
+export function packThumbPromptCaption(pack: PackRecord): string {
+  return (
+    `${E.PHOTO.html()} <b>Обложка пака «${escapeHtml(pack.title)}»</b>\n\n` +
+    `Отправь любую картинку (PNG, фото или стикер) — я автоматически сделаю идеальную миниатюру <code>100×100 px</code> и установлю её как иконку пака в списке Telegram.\n\n` +
+    `<blockquote>${E.INFO.html()} Или нажми <b>«Сбросить обложку»</b>, чтобы вернуть стандартную иконку первого элемента.</blockquote>`
+  );
+}
+
+export function adminHomeCaption(
+  stats: {
+    usersTotal: number;
+    usersLast24h: number;
+    usersLast7d: number;
+    packsTotal: number;
+    puzzlesTotal: number;
+    emojisTotal: number;
+    stickersTotal: number;
+    activeJobs: number;
+    hasActiveBroadcast: boolean;
+  },
+  opEnabled: boolean,
+  channelsCount: number,
+): string {
+  const opLabel = opEnabled ? `Вкл (${channelsCount} кан.)` : `Выкл (${channelsCount} в списке)`;
+  const bcastLine = stats.hasActiveBroadcast
+    ? `\n${E.LOADING.html()} Рассылка: <b>идёт прямо сейчас</b>`
+    : "";
+  return (
+    `${E.CROWN.html()} <b>Админ-панель студии</b>\n\n` +
+    `<blockquote>` +
+    `${E.STATS.html()} Пользователей: <b>${stats.usersTotal}</b> (+${stats.usersLast24h} за 24ч · +${stats.usersLast7d} за 7д)\n` +
+    `${E.CARDS_STACK.html()} Паков в базе: <b>${stats.packsTotal}</b>\n` +
+    `${E.PUZZLE.html()} Пазлов и баннеров: <b>${stats.puzzlesTotal}</b>\n` +
+    `${E.SMILE_SPARKLE.html()} Эмодзи: <b>${stats.emojisTotal}</b> · Стикеров: <b>${stats.stickersTotal}</b>\n` +
+    `${E.SHIELD_CHECK.html()} Обязательная подписка (ОП): <b>${opLabel}</b>\n` +
+    `${E.BOLT.html()} Активных задач: <b>${stats.activeJobs}</b>${bcastLine}` +
+    `</blockquote>`
+  );
+}
+
+export function adminSponsorsCaption(
+  enabled: boolean,
+  channels: RequiredChannel[],
+  checkNotes?: string[],
+): string {
+  const statusTxt = enabled ? "Включена" : "Выключена (доступ открыт всем)";
+  const chLines =
+    channels.length === 0
+      ? `${E.FOLDER.html()} Список каналов пуст.`
+      : channels
+          .map((ch, idx) => {
+            const note = checkNotes && checkNotes[idx] ? ` — ${checkNotes[idx]}` : "";
+            return `${idx + 1}. <a href="${escapeHtml(ch.url)}">${escapeHtml(ch.title)}</a> (<code>${escapeHtml(ch.chatId)}</code>)${note}`;
+          })
+          .join("\n");
+
+  return (
+    `${E.SHIELD_CHECK.html()} <b>Управление спонсорами (ОП)</b>\n\n` +
+    `<blockquote>` +
+    `${E.TOGGLES.html()} Статус ОП: <b>${statusTxt}</b>\n` +
+    `${E.LIST.html()} Каналов: <b>${channels.length}</b>\n\n` +
+    `${chLines}` +
+    `</blockquote>\n` +
+    `<i>${E.IDEA.html()} Бот должен быть админом в каждом канале, чтобы проверять подписки. Изменения применяются мгновенно без деплоя!</i>`
+  );
+}
+
+export function adminAddSponsorPromptCaption(): string {
+  return (
+    `${E.ADD_MORE.html()} <b>Добавление канала спонсора</b>\n\n` +
+    `Пришли канал в одном из форматов:\n` +
+    `<blockquote>` +
+    `• <code>@channel</code> или <code>https://t.me/channel</code>\n` +
+    `• <code>@channel | Название кнопки</code>\n` +
+    `• Приватный канал: <code>-1001234567890 | Спонсор | https://t.me/+invite</code>` +
+    `</blockquote>\n` +
+    `${E.WARNING.html()} Не забудь сначала добавить бота в админы канала.`
+  );
+}
+
+export function adminBroadcastPromptCaption(usersTotal: number): string {
+  return (
+    `${E.SEND.html()} <b>Новая рассылка (${usersTotal} польз.)</b>\n\n` +
+    `Отправь сюда <b>любое сообщение</b> для рассылки — текст с форматированием и премиум-эмодзи, фото с подписью, видео, GIF или стикер.\n\n` +
+    `<blockquote>${E.INFO.html()} После отправки сообщения сможешь прикрепить URL-кнопку и подтвердить запуск.</blockquote>`
+  );
+}
+
+export function adminBroadcastConfirmCaption(
+  usersTotal: number,
+  buttonText?: string | null,
+  buttonUrl?: string | null,
+): string {
+  const btnLine =
+    buttonText && buttonUrl
+      ? `${E.LINK.html()} Кнопка: <b>${escapeHtml(buttonText)}</b> → <code>${escapeHtml(buttonUrl)}</code>`
+      : `${E.LINK.html()} Кнопка: <i>нет</i>`;
+  return (
+    `${E.VERIFIED.html()} <b>Пост для рассылки готов!</b>\n\n` +
+    `<blockquote>` +
+    `${E.STATS.html()} Получателей в базе: <b>${usersTotal}</b>\n` +
+    `${btnLine}\n` +
+    `${E.BOLT.html()} Отправка пойдёт в фоне пачками по 15 чел., не мешая работе бота.` +
+    `</blockquote>\n` +
+    `Жми <b>Запустить рассылку</b> или добавь URL-кнопку ниже:`
   );
 }
 

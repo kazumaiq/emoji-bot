@@ -4,6 +4,7 @@ import { E, EFFECTS, getEffectId, nextEffectKey } from "./emojis.ts";
 import {
   decodeImage,
   inspectImageHeader,
+  makeCustomEmoji,
   parseGridText,
   recommendGrid,
   renderPuzzlePreview,
@@ -12,14 +13,22 @@ import {
 } from "./image_engine.ts";
 import { MAX_EMOJI_PACK_ITEMS, MAX_STICKER_PACK_ITEMS } from "./jobs.ts";
 import {
+  adminBroadcastConfirmKb,
+  adminHomeKb,
+  adminSponsorsKb,
   backToMenuKb,
+  bannerStudioKb,
   emojiStudioKb,
   mainMenuKb,
   packChooserKb,
   packDeleteConfirmKb,
   packDetailKb,
+  packEditorKb,
+  packItemDetailKb,
   packsListKb,
+  packThumbPromptKb,
   puzzleConfigKb,
+  quickAlbumKb,
   quickImageKb,
   settingsKb,
   stickerStudioKb,
@@ -29,6 +38,20 @@ import type { BannerNav } from "./media_nav.ts";
 import type { BotStorage } from "./storage.ts";
 import { TelegramApiError, type TelegramClient } from "./telegram.ts";
 import {
+  normalizeBannerStyle,
+  recommendBannerGrid,
+  renderTextBannerCanvas,
+  renderTextBannerPreview,
+  type BannerStyleKey,
+} from "./text_banner.ts";
+import {
+  adminAddSponsorPromptCaption,
+  adminBroadcastConfirmCaption,
+  adminBroadcastPromptCaption,
+  adminHomeCaption,
+  adminSponsorsCaption,
+  bannerPromptCaption,
+  bannerStudioCaption,
   buildPuzzleCopySnippet,
   buildPuzzleHtml,
   emojiStudioCaption,
@@ -36,9 +59,13 @@ import {
   infoCaption,
   mainMenuCaption,
   packDetailCaption,
+  packEditorCaption,
+  packItemDetailCaption,
   packsListCaption,
+  packThumbPromptCaption,
   puzzleConfigCaption,
   puzzleCustomGridPrompt,
+  quickAlbumCaption,
   quickImageCaption,
   settingsCaption,
   stickerStudioCaption,
@@ -48,16 +75,19 @@ import {
 import {
   nextSeamMode,
   normalizeSeamMode,
+  packUrl,
   type BannerName,
   type BuildJob,
   type ChannelCheckStatus,
   type FitMode,
   type ImageInfo,
+  type InlineQueryResultArticle,
   type PackType,
   type RequiredChannel,
   type SeamMode,
   type TgCallbackQuery,
   type TgChatMember,
+  type TgInlineQuery,
   type TgMessage,
   type TgUpdate,
 } from "./types.ts";
@@ -66,7 +96,9 @@ const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 const ALLOWED_EXTS = new Set([".png", ".webp", ".jpg", ".jpeg"]);
 const OUTLINE_CYCLE = [0, 10, 16];
 const PAGE_SIZE = 6;
+const EDITOR_PAGE_SIZE = 8;
 const SUB_CACHE_TTL_MS = 5 * 60 * 1000;
+const ALBUM_DEBOUNCE_MS = 850;
 
 export const DEFAULT_REQUIRED_CHANNELS: readonly RequiredChannel[] = [
   {
@@ -126,6 +158,7 @@ export function parseRequiredChannels(raw?: string): RequiredChannel[] {
 export const BOT_COMMANDS = [
   { command: "start", description: "Главное меню студии" },
   { command: "puzzle", description: "Сделать бесшовный пазл" },
+  { command: "banner", description: "Текстовый эмодзи-баннер" },
   { command: "emoji", description: "Создать премиум эмодзи-пак" },
   { command: "sticker", description: "Создать стикерпак 512 px" },
   { command: "packs", description: "Мои паки и пазлы" },
@@ -133,7 +166,7 @@ export const BOT_COMMANDS = [
   { command: "help", description: "О боте и советы по качеству" },
 ];
 
-export type ScheduleAlarmFn = () => Promise<void>;
+export type ScheduleAlarmFn = (delayMs?: number) => Promise<void>;
 
 function extractEmojiTag(text: string, fallback = "✨"): string {
   const cleaned = text.trim();
@@ -173,7 +206,9 @@ export class BotEngine {
     }
 
     try {
-      if (update.callback_query) {
+      if (update.inline_query) {
+        await this.onInlineQuery(update.inline_query);
+      } else if (update.callback_query) {
         await this.onCallbackQuery(update.callback_query);
       } else if (update.message) {
         await this.onMessage(update.message);
@@ -197,6 +232,123 @@ export class BotEngine {
         }
       }
     }
+  }
+
+  /** Flush any debounced media_group albums whose window expired. Returns next future flushAt or null. */
+  async flushDueAlbums(nowMs = Date.now()): Promise<number | null> {
+    const due = this.storage.popDuePendingAlbums(nowMs);
+    for (const album of due) {
+      try {
+        if (album.kind === "emoji_panel") {
+          const fsm = this.storage.getFsm(album.userId);
+          if (fsm.state !== "emoji:collecting") continue;
+          const mid =
+            album.panelMessageId ??
+            (typeof fsm.data.panel_message_id === "number" ? fsm.data.panel_message_id : null);
+          if (mid) {
+            await this.refreshEmojiPanel(album.chatId, mid, album.userId);
+          } else {
+            const queued = this.storage.countQueue("emj", album.userId);
+            const isExisting =
+              fsm.data.target_pack_id !== null && fsm.data.target_pack_id !== undefined;
+            const panel = await this.bannerNav.sendScreen(
+              album.chatId,
+              "emoji",
+              emojiStudioCaption({
+                targetTitle:
+                  typeof fsm.data.target_title === "string" ? fsm.data.target_title : null,
+                queuedCount: queued,
+                fitMode: fsm.data.fit_mode === "cover" ? "cover" : "fit",
+                needsRepainting: Boolean(fsm.data.needs_repainting),
+                sharpen: fsm.data.sharpen !== false,
+                fallbackEmoji: String(fsm.data.fallback_emoji ?? "✨"),
+                customTitle:
+                  typeof fsm.data.custom_title === "string" ? fsm.data.custom_title : null,
+                isExistingPack: isExisting,
+              }),
+              emojiStudioKb({
+                queuedCount: queued,
+                fitMode: fsm.data.fit_mode === "cover" ? "cover" : "fit",
+                needsRepainting: Boolean(fsm.data.needs_repainting),
+                sharpen: fsm.data.sharpen !== false,
+                isExistingPack: isExisting,
+              }),
+            );
+            this.storage.updateFsmData(album.userId, { panel_message_id: panel.message_id });
+          }
+        } else if (album.kind === "sticker_panel") {
+          const fsm = this.storage.getFsm(album.userId);
+          if (fsm.state !== "sticker:collecting") continue;
+          const mid =
+            album.panelMessageId ??
+            (typeof fsm.data.panel_message_id === "number" ? fsm.data.panel_message_id : null);
+          if (mid) {
+            await this.refreshStickerPanel(album.chatId, mid, album.userId);
+          } else {
+            const queued = this.storage.countQueue("stk", album.userId);
+            const isExisting =
+              fsm.data.target_pack_id !== null && fsm.data.target_pack_id !== undefined;
+            const panel = await this.bannerNav.sendScreen(
+              album.chatId,
+              "sticker",
+              stickerStudioCaption({
+                targetTitle:
+                  typeof fsm.data.target_title === "string" ? fsm.data.target_title : null,
+                queuedCount: queued,
+                outlinePx: Number(fsm.data.outline_px ?? 0),
+                rounded: Boolean(fsm.data.rounded),
+                shadow: Boolean(fsm.data.shadow),
+                squareFit: Boolean(fsm.data.square_fit),
+                fallbackEmoji: String(fsm.data.fallback_emoji ?? "🎨"),
+                customTitle:
+                  typeof fsm.data.custom_title === "string" ? fsm.data.custom_title : null,
+              }),
+              stickerStudioKb({
+                queuedCount: queued,
+                outlinePx: Number(fsm.data.outline_px ?? 0),
+                rounded: Boolean(fsm.data.rounded),
+                shadow: Boolean(fsm.data.shadow),
+                squareFit: Boolean(fsm.data.square_fit),
+                isExistingPack: isExisting,
+              }),
+            );
+            this.storage.updateFsmData(album.userId, { panel_message_id: panel.message_id });
+          }
+        } else if (album.kind === "quick_album") {
+          if (album.fileIds.length === 0) continue;
+          const fallbackInfo: ImageInfo = album.firstInfo ?? {
+            width: 512,
+            height: 512,
+            hasAlpha: true,
+            sourceFormat: "IMAGE",
+          };
+          this.storage.setMeta(
+            `quick:${album.userId}`,
+            JSON.stringify({
+              fileId: album.fileIds[0],
+              fileIds: album.fileIds,
+              info: fallbackInfo,
+            }),
+          );
+          if (album.fileIds.length === 1) {
+            await this.tg.sendMessage({
+              chatId: album.chatId,
+              text: quickImageCaption(fallbackInfo),
+              replyMarkup: quickImageKb(),
+            });
+          } else {
+            await this.tg.sendMessage({
+              chatId: album.chatId,
+              text: quickAlbumCaption(album.fileIds.length, album.firstInfo),
+              replyMarkup: quickAlbumKb(album.fileIds.length),
+            });
+          }
+        }
+      } catch (err) {
+        console.error("Error flushing pending album for user", album.userId, err);
+      }
+    }
+    return this.storage.getNextPendingAlbumFlushAt();
   }
 
   // --- Image extraction & validation ---
@@ -300,22 +452,31 @@ export class BotEngine {
     }
   }
 
-  // --- Mandatory Channel Subscription Gate ---
+  // --- Mandatory Channel Subscription Gate (Dynamic Sponsors / ОП) ---
 
-  private channelsSignature(): string {
-    return this.requiredChannels.map((c) => c.chatId.toLowerCase()).join(",");
+  private getEffectiveRequiredChannels(): {
+    enabled: boolean;
+    channels: RequiredChannel[];
+    isCustom: boolean;
+  } {
+    return this.storage.getDynamicRequiredChannels(this.requiredChannels);
+  }
+
+  private channelsSignature(enabled: boolean, channels: readonly RequiredChannel[]): string {
+    return `${enabled ? "1" : "0"}|${channels.map((c) => c.chatId.toLowerCase()).join(",")}`;
   }
 
   private async checkUserSubscriptions(
     userId: number,
     forceFresh = false,
   ): Promise<{ allSubscribed: boolean; statuses: ChannelCheckStatus[] }> {
-    if (this.requiredChannels.length === 0) {
+    const { enabled, channels } = this.getEffectiveRequiredChannels();
+    if (!enabled || channels.length === 0) {
       return { allSubscribed: true, statuses: [] };
     }
 
     const cacheKey = `sub_ok:${userId}`;
-    const sig = this.channelsSignature();
+    const sig = this.channelsSignature(enabled, channels);
 
     if (!forceFresh) {
       const cached = this.storage.getMeta(cacheKey);
@@ -327,7 +488,7 @@ export class BotEngine {
           if (cachedSig === sig && Number.isFinite(ts) && Date.now() - ts < SUB_CACHE_TTL_MS) {
             return {
               allSubscribed: true,
-              statuses: this.requiredChannels.map((channel) => ({ channel, subscribed: true })),
+              statuses: channels.map((channel) => ({ channel, subscribed: true })),
             };
           }
         }
@@ -335,7 +496,7 @@ export class BotEngine {
     }
 
     const statuses: ChannelCheckStatus[] = await Promise.all(
-      this.requiredChannels.map(async (channel) => {
+      channels.map(async (channel) => {
         try {
           const member = await this.tg.getChatMember(channel.chatId, userId);
           return { channel, subscribed: isChatMemberSubscribed(member) };
@@ -357,6 +518,93 @@ export class BotEngine {
     return { allSubscribed, statuses };
   }
 
+  // --- Inline Mode (@botname in any chat or channel) ---
+
+  private async onInlineQuery(iq: TgInlineQuery): Promise<void> {
+    const uid = iq.from.id;
+    const sub = await this.checkUserSubscriptions(uid, false);
+    if (!sub.allSubscribed) {
+      await this.tg.answerInlineQuery({
+        inlineQueryId: iq.id,
+        results: [],
+        cacheTime: 5,
+        isPersonal: true,
+        button: {
+          text: "Подпишись на каналы в боте",
+          start_parameter: "inline_sub",
+        },
+      });
+      return;
+    }
+
+    const query = iq.query.trim().toLowerCase();
+    const allPacks = this.storage.listPacks(uid, { limit: 50 });
+    const filtered = allPacks.filter((pack) => {
+      if (pack.pack_type === "sticker") return false;
+      if (pack.emoji_ids.length === 0) return false;
+      if (!query) return true;
+      const grid = `${pack.grid_cols}x${pack.grid_rows}`;
+      return (
+        pack.title.toLowerCase().includes(query) ||
+        pack.short_name.toLowerCase().includes(query) ||
+        grid.includes(query)
+      );
+    });
+
+    const results: InlineQueryResultArticle[] = [];
+    for (const pack of filtered.slice(0, 25)) {
+      if (pack.pack_type === "puzzle" && pack.grid_cols > 0 && pack.grid_rows > 0) {
+        const isBanner = pack.title.toLowerCase().startsWith("баннер:");
+        const mosaicHtml = buildPuzzleHtml(
+          pack.emoji_ids,
+          pack.grid_cols,
+          pack.grid_rows,
+          isBanner ? "🔤" : "🧩",
+        );
+        results.push({
+          type: "article",
+          id: `pzl_${pack.id}`,
+          title: `${isBanner ? "🔤" : "🧩"} ${pack.title}`,
+          description: `Сетка ${pack.grid_cols}×${pack.grid_rows} (${pack.items_count} эмодзи) · Нажми, чтобы отправить`,
+          input_message_content: {
+            message_text: mosaicHtml,
+            parse_mode: "HTML",
+          },
+        });
+      } else if (pack.pack_type === "emoji") {
+        const preview = pack.emoji_ids
+          .slice(0, 16)
+          .map((eid) => `<tg-emoji emoji-id="${eid}">✨</tg-emoji>`)
+          .join("");
+        results.push({
+          type: "article",
+          id: `emj_${pack.id}`,
+          title: `✨ ${pack.title}`,
+          description: `Эмодзи-пак (${pack.items_count} шт.) · Превью + ссылка`,
+          input_message_content: {
+            message_text: `${preview}\n<a href="${packUrl(pack)}">${escapeHtml(pack.title)}</a>`,
+            parse_mode: "HTML",
+            link_preview_options: { is_disabled: true },
+          },
+        });
+      }
+    }
+
+    await this.tg.answerInlineQuery({
+      inlineQueryId: iq.id,
+      results,
+      cacheTime: 5,
+      isPersonal: true,
+      button: {
+        text:
+          results.length > 0
+            ? "Создать новый пазл или баннер"
+            : "Создать первый пазл / баннер в боте",
+        start_parameter: "inline_new",
+      },
+    });
+  }
+
   private async cbCheckSubscription(cb: TgCallbackQuery): Promise<void> {
     const uid = cb.from.id;
     const msg = cb.message;
@@ -375,7 +623,7 @@ export class BotEngine {
       const alertText =
         missing.length === 1
           ? `Осталось подписаться на: ${missing[0]}`
-          : "Подпишись на оба канала и нажми «Проверить подписку» ещё раз!";
+          : "Подпишись на обязательные каналы и нажми «Проверить подписку» ещё раз!";
       await this.tg.answerCallbackQuery(cb.id, alertText, true);
       return;
     }
@@ -400,11 +648,31 @@ export class BotEngine {
     const uid = message.from.id;
     const text = message.text?.trim() ?? "";
     const cmd = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
+    const isAdmin = this.adminIds.has(uid);
+    const fsmBeforeGate = this.storage.getFsm(uid);
 
-    // Always allow admins to inspect stats
-    if ((cmd === "/admin" || cmd === "/stats") && this.adminIds.has(uid)) {
-      await this.cmdAdminStats(message);
-      return;
+    // Always allow admins to open admin panel, broadcast, or complete admin FSM flows without ОП lockouts
+    if (isAdmin) {
+      if (cmd === "/admin" || cmd === "/stats") {
+        await this.cmdAdminStats(message);
+        return;
+      }
+      if (cmd === "/broadcast") {
+        await this.cmdBroadcast(message);
+        return;
+      }
+      if (fsmBeforeGate.state === "admin:waiting_broadcast_post" && cmd !== "/cancel" && cmd !== "/start") {
+        await this.onAdminBroadcastPost(message);
+        return;
+      }
+      if (fsmBeforeGate.state === "admin:waiting_sponsor_channel" && text && cmd !== "/cancel" && cmd !== "/start") {
+        await this.onAdminAddSponsorChannel(message, text);
+        return;
+      }
+      if (fsmBeforeGate.state === "admin:waiting_broadcast_button" && text && cmd !== "/cancel" && cmd !== "/start") {
+        await this.onAdminBroadcastButton(message, text);
+        return;
+      }
     }
 
     // Require subscriptions to all mandatory channels before any bot usage
@@ -427,6 +695,10 @@ export class BotEngine {
       }
       if (cmd === "/puzzle") {
         await this.cmdPuzzle(message);
+        return;
+      }
+      if (cmd === "/banner") {
+        await this.cmdBanner(message);
         return;
       }
       if (cmd === "/emoji") {
@@ -453,6 +725,10 @@ export class BotEngine {
         await this.cmdAdminStats(message);
         return;
       }
+      if (cmd === "/broadcast") {
+        await this.cmdBroadcast(message);
+        return;
+      }
     }
 
     const fsm = this.storage.getFsm(uid);
@@ -460,6 +736,10 @@ export class BotEngine {
 
     // Media inputs by state
     if (hasMedia) {
+      if (fsm.state === "packs:waiting_thumb") {
+        await this.onPackThumbImage(message);
+        return;
+      }
       if (fsm.state === "puzzle:waiting_image" || fsm.state === "puzzle:configuring") {
         await this.onPuzzleImage(message);
         return;
@@ -472,13 +752,21 @@ export class BotEngine {
         await this.onStickerImage(message);
         return;
       }
-      // Smart quick-upload when no stateful input is active
+      // Smart quick-upload (single image OR debounced album) when no stateful input is active
       await this.onQuickImage(message);
       return;
     }
 
     // Text inputs by state
     if (text) {
+      if (fsm.state === "banner:waiting_text") {
+        await this.onBannerText(message, text);
+        return;
+      }
+      if (fsm.state === "banner:waiting_title") {
+        await this.onBannerTitle(message, text);
+        return;
+      }
       if (fsm.state === "puzzle:waiting_custom_grid") {
         await this.onPuzzleCustomGrid(message, text);
         return;
@@ -507,6 +795,17 @@ export class BotEngine {
         await this.onPackNewTitle(message, text);
         return;
       }
+      if (fsm.state === "packs:waiting_item_tag") {
+        await this.onPackItemTag(message, text);
+        return;
+      }
+      if (fsm.state === "packs:waiting_thumb") {
+        await this.tg.sendMessage({
+          chatId: message.chat.id,
+          text: `<blockquote>${E.INFO.html()} Отправь картинку (PNG, фото или стикер) для обложки пака.</blockquote>`,
+        });
+        return;
+      }
       if (fsm.state === "puzzle:waiting_image") {
         await this.tg.sendMessage({
           chatId: message.chat.id,
@@ -521,6 +820,7 @@ export class BotEngine {
   private async cmdStart(message: TgMessage, isStartCmd: boolean): Promise<void> {
     const from = message.from!;
     this.storage.clearFsm(from.id);
+    this.storage.clearPendingAlbum(from.id);
     const user = this.storage.ensureUser(from.id, from.username ?? null, from.first_name ?? "");
 
     if (user.animations_enabled && isStartCmd) {
@@ -576,26 +876,49 @@ export class BotEngine {
     if (!this.adminIds.has(uid)) {
       return;
     }
-    const s = this.storage.getGlobalStats();
-    const channelsSummary =
-      this.requiredChannels.length > 0
-        ? this.requiredChannels.map((c) => escapeHtml(c.chatId)).join(", ")
-        : "выключены";
+    this.storage.clearFsm(uid);
+    await this.renderAdminHome(message.chat.id, null);
+  }
+
+  private async cmdBroadcast(message: TgMessage): Promise<void> {
+    const uid = message.from!.id;
+    if (!this.adminIds.has(uid)) {
+      return;
+    }
+    const active = this.storage.getActiveBroadcastJob();
+    if (active) {
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text: `<blockquote>${E.WARNING.html()} Рассылка уже идёт. Останови текущую в админ-панели перед запуском новой.</blockquote>`,
+        replyMarkup: adminHomeKb({
+          opEnabled: this.getEffectiveRequiredChannels().enabled,
+          channelsCount: this.getEffectiveRequiredChannels().channels.length,
+          hasActiveBroadcast: true,
+        }),
+      });
+      return;
+    }
+    const stats = this.storage.getGlobalStats();
+    this.storage.setFsmState(uid, "admin:waiting_broadcast_post", {});
     await this.tg.sendMessage({
       chatId: message.chat.id,
-      text:
-        `${E.STATS.html()} <b>Админ-статистика ${escapeHtml(this.brandName)}</b>\n\n` +
-        `<blockquote>` +
-        `${E.BOT.html()} Пользователей: <b>${s.usersTotal}</b>\n` +
-        `${E.CARDS_STACK.html()} Паков всего: <b>${s.packsTotal}</b>\n` +
-        `${E.PUZZLE.html()} Пазлов собрано: <b>${s.puzzlesTotal}</b>\n` +
-        `${E.SMILE_SPARKLE.html()} Эмодзи создано: <b>${s.emojisTotal}</b>\n` +
-        `${E.STICKER.html()} Стикеров сделано: <b>${s.stickersTotal}</b>\n` +
-        `${E.STOPWATCH.html()} Активных задач: <b>${s.activeJobs}</b>\n` +
-        `${E.SHIELD_CHECK.html()} Обязательные каналы: <b>${channelsSummary}</b>` +
-        `</blockquote>`,
-      replyMarkup: backToMenuKb(),
+      text: adminBroadcastPromptCaption(stats.usersTotal),
+      replyMarkup: {
+        inline_keyboard: [[{ text: "Отмена", callback_data: "adm:home", style: "danger" }]],
+      },
     });
+  }
+
+  private async cmdBanner(message: TgMessage): Promise<void> {
+    const from = message.from!;
+    this.storage.ensureUser(from.id, from.username ?? null, from.first_name ?? "");
+    this.storage.setFsmState(from.id, "banner:waiting_text", {});
+    await this.bannerNav.sendScreen(
+      message.chat.id,
+      "puzzle",
+      bannerPromptCaption(),
+      backToMenuKb(),
+    );
   }
 
   private async cmdPuzzle(message: TgMessage): Promise<void> {
@@ -625,7 +948,7 @@ export class BotEngine {
         packChooserKb("emoji", existing),
       );
     } else {
-      await this.startEmojiSession(message, uid, null, null, false);
+      await this.startEmojiSession(message, uid, null, [], false);
     }
   }
 
@@ -644,7 +967,7 @@ export class BotEngine {
         packChooserKb("sticker", existing),
       );
     } else {
-      await this.startStickerSession(message, uid, null, null, false);
+      await this.startStickerSession(message, uid, null, [], false);
     }
   }
 
@@ -655,12 +978,30 @@ export class BotEngine {
     await this.renderPacksPage(message, from.id, "all", 0, false);
   }
 
-  // --- Quick upload ---
+  // --- Quick upload (single image OR clean debounced album) ---
 
   private async onQuickImage(message: TgMessage): Promise<void> {
     const from = message.from!;
     const uid = from.id;
     this.storage.ensureUser(uid, from.username ?? null, from.first_name ?? "");
+
+    if (message.media_group_id) {
+      const extracted = await this.extractImageFromMessage(message, false);
+      if (extracted.error || !extracted.fileId) return;
+      this.storage.upsertPendingAlbum({
+        userId: uid,
+        chatId: message.chat.id,
+        kind: "quick_album",
+        mediaGroupId: message.media_group_id,
+        fileId: extracted.fileId,
+        firstInfo: extracted.info ?? null,
+        flushAt: Date.now() + ALBUM_DEBOUNCE_MS,
+        maxItems: MAX_EMOJI_PACK_ITEMS,
+      });
+      await this.scheduleAlarm(ALBUM_DEBOUNCE_MS);
+      return;
+    }
+
     const extracted = await this.extractImageFromMessage(message, true);
     if (extracted.error || !extracted.fileId || !extracted.info) {
       await this.tg.sendMessage({
@@ -672,7 +1013,11 @@ export class BotEngine {
 
     this.storage.setMeta(
       `quick:${uid}`,
-      JSON.stringify({ fileId: extracted.fileId, info: extracted.info }),
+      JSON.stringify({
+        fileId: extracted.fileId,
+        fileIds: [extracted.fileId],
+        info: extracted.info,
+      }),
     );
     await this.tg.sendMessage({
       chatId: message.chat.id,
@@ -693,6 +1038,12 @@ export class BotEngine {
       return;
     }
 
+    // Admin dashboard callbacks always bypass ОП gate for configured admins
+    if (data.startsWith("adm:")) {
+      await this.cbAdminRoute(cb, data);
+      return;
+    }
+
     const sub = await this.checkUserSubscriptions(uid, false);
     if (!sub.allSubscribed) {
       if (msg) {
@@ -703,12 +1054,13 @@ export class BotEngine {
           subscriptionGateKb(sub.statuses),
         );
       }
-      await this.tg.answerCallbackQuery(cb.id, "Сначала подпишись на оба канала!", true);
+      await this.tg.answerCallbackQuery(cb.id, "Сначала подпишись на обязательные каналы!", true);
       return;
     }
 
     if (data === "nav:home") {
       this.storage.clearFsm(uid);
+      this.storage.clearPendingAlbum(uid);
       const user = this.storage.ensureUser(uid, cb.from.username ?? null, cb.from.first_name ?? "");
       if (msg) {
         await this.bannerNav.editOrSendScreen(
@@ -753,6 +1105,25 @@ export class BotEngine {
 
     if (data.startsWith("quick:")) {
       await this.cbQuickAction(cb, data.split(":")[1]);
+      return;
+    }
+
+    // Text Emoji Banner Studio
+    if (data === "mode:banner") {
+      this.storage.setFsmState(uid, "banner:waiting_text", {});
+      if (msg) {
+        await this.bannerNav.editOrSendScreen(
+          msg,
+          "puzzle",
+          bannerPromptCaption(),
+          backToMenuKb(),
+        );
+      }
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+    if (data.startsWith("bnr:")) {
+      await this.cbBannerRoute(cb, data);
       return;
     }
 
@@ -826,20 +1197,20 @@ export class BotEngine {
             packChooserKb("emoji", existing),
           );
         } else {
-          await this.startEmojiSession(msg, uid, null, null, true);
+          await this.startEmojiSession(msg, uid, null, [], true);
         }
       }
       await this.tg.answerCallbackQuery(cb.id);
       return;
     }
     if (data === "emj:new") {
-      if (msg) await this.startEmojiSession(msg, uid, null, null, true);
+      if (msg) await this.startEmojiSession(msg, uid, null, [], true);
       await this.tg.answerCallbackQuery(cb.id);
       return;
     }
     if (data.startsWith("emj:use:")) {
       const packId = Number(data.split(":")[2]);
-      if (msg) await this.startEmojiSession(msg, uid, packId, null, true);
+      if (msg) await this.startEmojiSession(msg, uid, packId, [], true);
       await this.tg.answerCallbackQuery(cb.id);
       return;
     }
@@ -873,6 +1244,7 @@ export class BotEngine {
     }
     if (data === "emj:clear") {
       this.storage.clearQueue("emj", uid);
+      this.storage.clearPendingAlbum(uid);
       if (msg) await this.refreshEmojiPanel(msg.chat.id, msg.message_id, uid);
       await this.tg.answerCallbackQuery(cb.id, "Очередь очищена");
       return;
@@ -896,20 +1268,20 @@ export class BotEngine {
             packChooserKb("sticker", existing),
           );
         } else {
-          await this.startStickerSession(msg, uid, null, null, true);
+          await this.startStickerSession(msg, uid, null, [], true);
         }
       }
       await this.tg.answerCallbackQuery(cb.id);
       return;
     }
     if (data === "stk:new") {
-      if (msg) await this.startStickerSession(msg, uid, null, null, true);
+      if (msg) await this.startStickerSession(msg, uid, null, [], true);
       await this.tg.answerCallbackQuery(cb.id);
       return;
     }
     if (data.startsWith("stk:use:")) {
       const packId = Number(data.split(":")[2]);
-      if (msg) await this.startStickerSession(msg, uid, packId, null, true);
+      if (msg) await this.startStickerSession(msg, uid, packId, [], true);
       await this.tg.answerCallbackQuery(cb.id);
       return;
     }
@@ -943,6 +1315,7 @@ export class BotEngine {
     }
     if (data === "stk:clear") {
       this.storage.clearQueue("stk", uid);
+      this.storage.clearPendingAlbum(uid);
       if (msg) await this.refreshStickerPanel(msg.chat.id, msg.message_id, uid);
       await this.tg.answerCallbackQuery(cb.id, "Очередь очищена");
       return;
@@ -952,7 +1325,7 @@ export class BotEngine {
       return;
     }
 
-    // Packs manager
+    // Packs manager & Pack Editor
     if (data.startsWith("packs:")) {
       const parts = data.split(":");
       this.storage.clearFsm(uid);
@@ -988,6 +1361,50 @@ export class BotEngine {
         );
       }
       await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+    if (data.startsWith("pack:edit:")) {
+      const parts = data.split(":");
+      await this.cbPackEdit(cb, Number(parts[2]), Number(parts[3] || 0));
+      return;
+    }
+    if (data.startsWith("pack:item:")) {
+      const parts = data.split(":");
+      await this.cbPackItem(cb, Number(parts[2]), Number(parts[3]), Number(parts[4] || 0));
+      return;
+    }
+    if (data.startsWith("pack:itemmove:")) {
+      const parts = data.split(":");
+      await this.cbPackItemMove(
+        cb,
+        Number(parts[2]),
+        Number(parts[3]),
+        Number(parts[4]),
+        Number(parts[5] || 0),
+      );
+      return;
+    }
+    if (data.startsWith("pack:itemtag:")) {
+      const parts = data.split(":");
+      await this.cbPackItemTagPrompt(cb, Number(parts[2]), Number(parts[3]), Number(parts[4] || 0));
+      return;
+    }
+    if (data.startsWith("pack:itemdel:")) {
+      const parts = data.split(":");
+      await this.cbPackItemDelete(cb, Number(parts[2]), Number(parts[3]), Number(parts[4] || 0));
+      return;
+    }
+    if (data.startsWith("pack:itemshow:")) {
+      const parts = data.split(":");
+      await this.cbPackItemShow(cb, Number(parts[2]), Number(parts[3]));
+      return;
+    }
+    if (data.startsWith("pack:thumbclear:")) {
+      await this.cbPackThumbClear(cb, Number(data.split(":")[2]));
+      return;
+    }
+    if (data.startsWith("pack:thumb:")) {
+      await this.cbPackThumbPrompt(cb, Number(data.split(":")[2]));
       return;
     }
     if (data.startsWith("pack:sendpuzzle:")) {
@@ -1156,15 +1573,23 @@ export class BotEngine {
       await this.tg.answerCallbackQuery(cb.id, "Картинка устарела — отправь её ещё раз", true);
       return;
     }
-    const { fileId, info } = JSON.parse(rawMeta) as { fileId: string; info: ImageInfo };
+    const parsed = JSON.parse(rawMeta) as {
+      fileId: string;
+      fileIds?: string[];
+      info: ImageInfo;
+    };
+    const allIds =
+      Array.isArray(parsed.fileIds) && parsed.fileIds.length > 0
+        ? parsed.fileIds
+        : [parsed.fileId];
 
     if (action === "puzzle") {
-      const rawBytes = await this.tg.downloadFile(fileId);
-      await this.openPuzzleConfigurator(cb.message, uid, fileId, rawBytes, info, false);
-    } else if (action === "emoji") {
-      await this.startEmojiSession(cb.message, uid, null, fileId, false);
-    } else if (action === "sticker") {
-      await this.startStickerSession(cb.message, uid, null, fileId, false);
+      const rawBytes = await this.tg.downloadFile(allIds[0]);
+      await this.openPuzzleConfigurator(cb.message, uid, allIds[0], rawBytes, parsed.info, false);
+    } else if (action === "emoji" || action === "album_emoji") {
+      await this.startEmojiSession(cb.message, uid, null, allIds, false);
+    } else if (action === "sticker" || action === "album_sticker") {
+      await this.startStickerSession(cb.message, uid, null, allIds, false);
     }
     await this.tg.answerCallbackQuery(cb.id);
   }
@@ -1173,6 +1598,15 @@ export class BotEngine {
 
   private async onPuzzleImage(message: TgMessage): Promise<void> {
     const uid = message.from!.id;
+    // If user sends an album in puzzle mode, configure only the 1st photo instead of spawning N configurators
+    if (message.media_group_id) {
+      const seenKey = `pzl_grp:${uid}`;
+      if (this.storage.getMeta(seenKey) === message.media_group_id) {
+        return;
+      }
+      this.storage.setMeta(seenKey, message.media_group_id);
+    }
+
     const extracted = await this.extractImageFromMessage(message, true);
     if (extracted.error || !extracted.fileId || !extracted.rawBytes || !extracted.info) {
       await this.tg.sendMessage({
@@ -1629,12 +2063,16 @@ export class BotEngine {
     message: TgMessage,
     userId: number,
     targetPackId: number | null,
-    initialFileId: string | null,
+    initialFileIds: string[],
     editExisting: boolean,
   ): Promise<void> {
     const user = this.storage.getUser(userId);
     this.storage.clearQueue("emj", userId);
-    const queued = initialFileId ? this.storage.appendQueue("emj", userId, initialFileId) : 0;
+    this.storage.clearPendingAlbum(userId);
+    let queued = 0;
+    for (const fid of initialFileIds.slice(0, MAX_EMOJI_PACK_ITEMS)) {
+      queued = this.storage.appendQueue("emj", userId, fid);
+    }
 
     let resolvedPackId = targetPackId;
     let targetTitle: string | null = null;
@@ -1730,17 +2168,37 @@ export class BotEngine {
     const uid = message.from!.id;
     const extracted = await this.extractImageFromMessage(message, false);
     if (extracted.error || !extracted.fileId) {
-      await this.tg.sendMessage({
-        chatId: message.chat.id,
-        text: `<blockquote>${E.WARNING.html()} ${extracted.error ?? "Не удалось добавить изображение."}</blockquote>`,
-      });
+      if (!message.media_group_id) {
+        await this.tg.sendMessage({
+          chatId: message.chat.id,
+          text: `<blockquote>${E.WARNING.html()} ${extracted.error ?? "Не удалось добавить изображение."}</blockquote>`,
+        });
+      }
       return;
     }
 
     const queued = this.storage.appendQueue("emj", uid, extracted.fileId);
     const { data } = this.storage.getFsm(uid);
-    if (typeof data.panel_message_id === "number") {
-      await this.refreshEmojiPanel(message.chat.id, data.panel_message_id, uid);
+    const panelMid = typeof data.panel_message_id === "number" ? data.panel_message_id : null;
+
+    // Clean album receiver: debounce panel refresh until the whole media_group finishes arriving
+    if (message.media_group_id) {
+      this.storage.upsertPendingAlbum({
+        userId: uid,
+        chatId: message.chat.id,
+        kind: "emoji_panel",
+        mediaGroupId: message.media_group_id,
+        panelMessageId: panelMid,
+        fileId: extracted.fileId,
+        flushAt: Date.now() + ALBUM_DEBOUNCE_MS,
+        maxItems: MAX_EMOJI_PACK_ITEMS,
+      });
+      await this.scheduleAlarm(ALBUM_DEBOUNCE_MS);
+      return;
+    }
+
+    if (panelMid !== null) {
+      await this.refreshEmojiPanel(message.chat.id, panelMid, uid);
     } else {
       const isExisting = data.target_pack_id !== null && data.target_pack_id !== undefined;
       const panel = await this.bannerNav.sendScreen(
@@ -1870,6 +2328,7 @@ export class BotEngine {
     });
 
     this.storage.clearQueue("emj", uid);
+    this.storage.clearPendingAlbum(uid);
     this.storage.clearFsm(uid);
 
     const job: BuildJob = {
@@ -1907,12 +2366,16 @@ export class BotEngine {
     message: TgMessage,
     userId: number,
     targetPackId: number | null,
-    initialFileId: string | null,
+    initialFileIds: string[],
     editExisting: boolean,
   ): Promise<void> {
     const user = this.storage.getUser(userId);
     this.storage.clearQueue("stk", userId);
-    const queued = initialFileId ? this.storage.appendQueue("stk", userId, initialFileId) : 0;
+    this.storage.clearPendingAlbum(userId);
+    let queued = 0;
+    for (const fid of initialFileIds.slice(0, MAX_STICKER_PACK_ITEMS)) {
+      queued = this.storage.appendQueue("stk", userId, fid);
+    }
 
     let resolvedPackId = targetPackId;
     let targetTitle: string | null = null;
@@ -2011,17 +2474,36 @@ export class BotEngine {
     const uid = message.from!.id;
     const extracted = await this.extractImageFromMessage(message, false);
     if (extracted.error || !extracted.fileId) {
-      await this.tg.sendMessage({
-        chatId: message.chat.id,
-        text: `<blockquote>${E.WARNING.html()} ${extracted.error ?? "Не удалось добавить изображение."}</blockquote>`,
-      });
+      if (!message.media_group_id) {
+        await this.tg.sendMessage({
+          chatId: message.chat.id,
+          text: `<blockquote>${E.WARNING.html()} ${extracted.error ?? "Не удалось добавить изображение."}</blockquote>`,
+        });
+      }
       return;
     }
 
     const queued = this.storage.appendQueue("stk", uid, extracted.fileId);
     const { data } = this.storage.getFsm(uid);
-    if (typeof data.panel_message_id === "number") {
-      await this.refreshStickerPanel(message.chat.id, data.panel_message_id, uid);
+    const panelMid = typeof data.panel_message_id === "number" ? data.panel_message_id : null;
+
+    if (message.media_group_id) {
+      this.storage.upsertPendingAlbum({
+        userId: uid,
+        chatId: message.chat.id,
+        kind: "sticker_panel",
+        mediaGroupId: message.media_group_id,
+        panelMessageId: panelMid,
+        fileId: extracted.fileId,
+        flushAt: Date.now() + ALBUM_DEBOUNCE_MS,
+        maxItems: MAX_STICKER_PACK_ITEMS,
+      });
+      await this.scheduleAlarm(ALBUM_DEBOUNCE_MS);
+      return;
+    }
+
+    if (panelMid !== null) {
+      await this.refreshStickerPanel(message.chat.id, panelMid, uid);
     } else {
       const isExisting = data.target_pack_id !== null && data.target_pack_id !== undefined;
       const panel = await this.bannerNav.sendScreen(
@@ -2151,6 +2633,7 @@ export class BotEngine {
     });
 
     this.storage.clearQueue("stk", uid);
+    this.storage.clearPendingAlbum(uid);
     this.storage.clearFsm(uid);
 
     const job: BuildJob = {
@@ -2183,7 +2666,306 @@ export class BotEngine {
     await this.scheduleAlarm();
   }
 
-  // --- Packs Manager ---
+  // --- Text Emoji Banner Studio ---
+
+  private async onBannerText(message: TgMessage, text: string): Promise<void> {
+    const uid = message.from!.id;
+    const cleaned = text.trim().slice(0, 60);
+    if (!cleaned) {
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text: `<blockquote>${E.WARNING.html()} Пришли хотя бы 1 символ для баннера (например: <code>ПРАЙС</code>).</blockquote>`,
+      });
+      return;
+    }
+
+    const { data } = this.storage.getFsm(uid);
+    if (typeof data.prompt_message_id === "number") {
+      await this.tg.deleteMessage(message.chat.id, data.prompt_message_id);
+    }
+
+    const user = this.storage.getUser(uid);
+    const style = normalizeBannerStyle(data.style);
+    const [cols, rows] = recommendBannerGrid(cleaned);
+    const seamMode = user.default_puzzle_seam;
+    const customTitle = typeof data.custom_title === "string" ? data.custom_title : null;
+
+    const previewBytes = await renderTextBannerPreview(cleaned, cols, rows, { style, seamMode });
+    const caption = bannerStudioCaption({
+      text: cleaned,
+      style,
+      cols,
+      rows,
+      seamMode,
+      customTitle,
+    });
+    const kb = bannerStudioKb({ style, cols, rows, seamMode });
+
+    const sent = await this.tg.sendPhoto({
+      chatId: message.chat.id,
+      photo: { bytes: previewBytes, filename: "banner_preview.png", contentType: "image/png" },
+      caption,
+      replyMarkup: kb,
+    });
+
+    this.storage.setFsmState(uid, "banner:configuring", {
+      banner_text: cleaned,
+      style,
+      cols,
+      rows,
+      seam_mode: seamMode,
+      custom_title: customTitle,
+      panel_message_id: sent.message_id,
+      prompt_message_id: null,
+    });
+  }
+
+  private async onBannerTitle(message: TgMessage, text: string): Promise<void> {
+    const uid = message.from!.id;
+    const title = text.trim().slice(0, 64);
+    const { data } = this.storage.getFsm(uid);
+    if (typeof data.prompt_message_id === "number") {
+      await this.tg.deleteMessage(message.chat.id, data.prompt_message_id);
+    }
+    await this.tg.deleteMessage(message.chat.id, message.message_id);
+
+    this.storage.setFsmState(uid, "banner:configuring", {
+      ...data,
+      custom_title: title || null,
+      prompt_message_id: null,
+    });
+
+    if (typeof data.panel_message_id === "number" && typeof data.banner_text === "string") {
+      const style = normalizeBannerStyle(data.style);
+      const cols = Number(data.cols ?? 4);
+      const rows = Number(data.rows ?? 1);
+      const seamMode = normalizeSeamMode(data.seam_mode);
+      try {
+        await this.tg.editMessageCaption({
+          chatId: message.chat.id,
+          messageId: data.panel_message_id,
+          caption: bannerStudioCaption({
+            text: data.banner_text,
+            style,
+            cols,
+            rows,
+            seamMode,
+            customTitle: title || null,
+          }),
+          replyMarkup: bannerStudioKb({ style, cols, rows, seamMode }),
+        });
+        return;
+      } catch {
+        // ignore if unchanged
+      }
+    }
+  }
+
+  private async refreshBannerStudio(message: TgMessage, userId: number): Promise<boolean> {
+    const { data } = this.storage.getFsm(userId);
+    const bannerText = typeof data.banner_text === "string" ? data.banner_text : null;
+    if (!bannerText) return false;
+    const style = normalizeBannerStyle(data.style);
+    const cols = Number(data.cols ?? 4);
+    const rows = Number(data.rows ?? 1);
+    const seamMode = normalizeSeamMode(data.seam_mode);
+    const customTitle = typeof data.custom_title === "string" ? data.custom_title : null;
+
+    const previewBytes = await renderTextBannerPreview(bannerText, cols, rows, {
+      style,
+      seamMode,
+    });
+    const caption = bannerStudioCaption({
+      text: bannerText,
+      style,
+      cols,
+      rows,
+      seamMode,
+      customTitle,
+    });
+    const kb = bannerStudioKb({ style, cols, rows, seamMode });
+    await this.bannerNav.editOrSendPhotoPreview(
+      message,
+      previewBytes,
+      caption,
+      kb,
+      "banner_preview.png",
+    );
+    return true;
+  }
+
+  private async cbBannerRoute(cb: TgCallbackQuery, data: string): Promise<void> {
+    const uid = cb.from.id;
+    const msg = cb.message;
+    const fsm = this.storage.getFsm(uid);
+
+    if (data.startsWith("bnr:style:")) {
+      const nextStyle = normalizeBannerStyle(data.split(":")[2]);
+      this.storage.setFsmState(uid, "banner:configuring", {
+        ...fsm.data,
+        style: nextStyle,
+      });
+      if (msg) {
+        const ok = await this.refreshBannerStudio(msg, uid);
+        if (!ok) {
+          await this.tg.answerCallbackQuery(cb.id, "Отправь текст баннера заново", true);
+          return;
+        }
+      }
+      await this.tg.answerCallbackQuery(cb.id, "Стиль обновлён!");
+      return;
+    }
+
+    if (data.startsWith("bnr:grid:")) {
+      const parts = data.split(":");
+      const cols = Math.max(2, Math.min(8, Number(parts[2] || 4)));
+      const rows = Math.max(1, Math.min(3, Number(parts[3] || 1)));
+      this.storage.setFsmState(uid, "banner:configuring", {
+        ...fsm.data,
+        cols,
+        rows,
+      });
+      if (msg) {
+        const ok = await this.refreshBannerStudio(msg, uid);
+        if (!ok) {
+          await this.tg.answerCallbackQuery(cb.id, "Отправь текст баннера заново", true);
+          return;
+        }
+      }
+      await this.tg.answerCallbackQuery(cb.id, `Сетка ${cols}×${rows}`);
+      return;
+    }
+
+    if (data === "bnr:toggle:seam") {
+      const nxt = nextSeamMode(normalizeSeamMode(fsm.data.seam_mode));
+      this.storage.setFsmState(uid, "banner:configuring", {
+        ...fsm.data,
+        seam_mode: nxt,
+      });
+      if (msg) {
+        const ok = await this.refreshBannerStudio(msg, uid);
+        if (!ok) {
+          await this.tg.answerCallbackQuery(cb.id, "Отправь текст баннера заново", true);
+          return;
+        }
+      }
+      await this.tg.answerCallbackQuery(cb.id, "Режим швов обновлён");
+      return;
+    }
+
+    if (data === "bnr:text") {
+      if (msg) {
+        const prompt = await this.tg.sendMessage({
+          chatId: msg.chat.id,
+          text: `<blockquote>${E.KEYBOARD.html()} Введи новый текст для баннера (1–2 строки):</blockquote>`,
+        });
+        this.storage.setFsmState(uid, "banner:waiting_text", {
+          ...fsm.data,
+          prompt_message_id: prompt.message_id,
+        });
+      }
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+
+    if (data === "bnr:title") {
+      if (msg) {
+        const prompt = await this.tg.sendMessage({
+          chatId: msg.chat.id,
+          text: `<blockquote>${E.PENCIL.html()} Введи название эмодзи-пака для баннера (до 64 символов):</blockquote>`,
+        });
+        this.storage.setFsmState(uid, "banner:waiting_title", {
+          ...fsm.data,
+          prompt_message_id: prompt.message_id,
+        });
+      }
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+
+    if (data === "bnr:build") {
+      await this.cbBannerBuild(cb);
+      return;
+    }
+
+    await this.tg.answerCallbackQuery(cb.id);
+  }
+
+  private async cbBannerBuild(cb: TgCallbackQuery): Promise<void> {
+    if (!cb.message) {
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+    const uid = cb.from.id;
+    if (this.storage.hasActiveJobForUser(uid)) {
+      await this.tg.answerCallbackQuery(cb.id, "Дождись завершения текущей сборки!", true);
+      return;
+    }
+
+    const { data } = this.storage.getFsm(uid);
+    const bannerText = typeof data.banner_text === "string" ? data.banner_text : null;
+    if (!bannerText) {
+      await this.tg.answerCallbackQuery(cb.id, "Текст баннера не найден — введи заново", true);
+      return;
+    }
+
+    const style: BannerStyleKey = normalizeBannerStyle(data.style);
+    const cols = Number(data.cols ?? 4);
+    const rows = Number(data.rows ?? 1);
+    const total = cols * rows;
+    const seamMode = normalizeSeamMode(data.seam_mode);
+    const defaultTitle = `Баннер: ${bannerText.replace(/\n/g, " ").slice(0, 48)}`;
+    const customTitle =
+      typeof data.custom_title === "string" && data.custom_title.trim()
+        ? data.custom_title.trim().slice(0, 64)
+        : defaultTitle;
+
+    await this.tg.answerCallbackQuery(cb.id, `Собираю баннер ${cols}×${rows}...`);
+    const user = this.storage.getUser(uid);
+    const progressMsg = await this.tg.sendMessage({
+      chatId: cb.message.chat.id,
+      text: `<blockquote>${E.LOADING.html()} Рендерю текстовый баннер ${cols}×${rows} (${total} эмодзи)…</blockquote>`,
+    });
+
+    const canvas = renderTextBannerCanvas(bannerText, cols, rows, { style, seamMode });
+    this.storage.clearFsm(uid);
+
+    const jobId = `bnr_${uid}_${Date.now()}`;
+    this.storage.saveJobBlob(
+      jobId,
+      new Uint8Array(canvas.data.buffer, canvas.data.byteOffset, canvas.data.byteLength),
+    );
+
+    const job: BuildJob = {
+      id: jobId,
+      userId: uid,
+      chatId: cb.message.chat.id,
+      kind: "puzzle",
+      phase: "upload",
+      progressMessageId: progressMsg.message_id,
+      animated: user.animations_enabled,
+      effectKey: user.effect_key,
+      cols,
+      rows,
+      fitMode: "cover",
+      seamMode,
+      sharpen: false,
+      customTitle,
+      fallbackEmoji: "🔤",
+      canvasWidth: canvas.width,
+      canvasHeight: canvas.height,
+      totalItems: total,
+      processedCount: 0,
+      uploadedFileIds: [],
+      appendIndex: 0,
+      retries: 0,
+      createdAt: Date.now(),
+    };
+    this.storage.saveJob(job);
+    await this.scheduleAlarm(25);
+  }
+
+  // --- Packs Manager & Pack Editor ---
 
   private async renderPacksPage(
     message: TgMessage,
@@ -2220,6 +3002,419 @@ export class BotEngine {
       await this.bannerNav.editOrSendScreen(message, banner, caption, kb);
     } else {
       await this.bannerNav.sendScreen(message.chat.id, banner, caption, kb);
+    }
+  }
+
+  private async renderPackEditor(
+    message: TgMessage,
+    userId: number,
+    packId: number,
+    page: number,
+  ): Promise<boolean> {
+    const pack = this.storage.getPack(packId, userId);
+    if (!pack) return false;
+
+    const set = await this.tg.getStickerSet(pack.short_name);
+    const emojiIds =
+      pack.pack_type !== "sticker"
+        ? set.stickers
+            .map((s) => s.custom_emoji_id)
+            .filter((id): id is string => Boolean(id))
+        : undefined;
+    this.storage.updatePackItems(pack.id, set.stickers.length, emojiIds);
+    const freshPack = this.storage.getPack(pack.id, userId) ?? pack;
+
+    const total = set.stickers.length;
+    const totalPages = Math.max(1, Math.ceil(total / EDITOR_PAGE_SIZE));
+    const safePage = Math.max(0, Math.min(page, totalPages - 1));
+    const offset = safePage * EDITOR_PAGE_SIZE;
+    const slice = set.stickers.slice(offset, offset + EDITOR_PAGE_SIZE);
+
+    const items = slice.map((st, idx) => ({
+      index: offset + idx,
+      emoji: st.emoji || "⭐",
+    }));
+    const previewEmojiItems = slice.map((st, idx) => ({
+      index: offset + idx,
+      emojiId: st.custom_emoji_id,
+      fallback: st.emoji || "⭐",
+    }));
+
+    const banner: BannerName =
+      freshPack.pack_type === "puzzle"
+        ? "puzzle"
+        : freshPack.pack_type === "emoji"
+          ? "emoji"
+          : "sticker";
+
+    await this.bannerNav.editOrSendScreen(
+      message,
+      banner,
+      packEditorCaption({
+        pack: freshPack,
+        total,
+        page: safePage,
+        totalPages,
+        previewEmojiItems,
+      }),
+      packEditorKb({
+        pack: freshPack,
+        items,
+        page: safePage,
+        totalPages,
+      }),
+    );
+    return true;
+  }
+
+  private async cbPackEdit(cb: TgCallbackQuery, packId: number, page: number): Promise<void> {
+    const uid = cb.from.id;
+    this.storage.clearFsm(uid);
+    if (!cb.message) {
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+    try {
+      const ok = await this.renderPackEditor(cb.message, uid, packId, page);
+      if (!ok) {
+        await this.tg.answerCallbackQuery(cb.id, "Пак не найден", true);
+        return;
+      }
+      await this.tg.answerCallbackQuery(cb.id);
+    } catch (err) {
+      const msg = err instanceof TelegramApiError ? err.description : String(err);
+      await this.tg.answerCallbackQuery(cb.id, `Не удалось загрузить пак: ${msg.slice(0, 120)}`, true);
+    }
+  }
+
+  private async cbPackItem(
+    cb: TgCallbackQuery,
+    packId: number,
+    index: number,
+    page: number,
+  ): Promise<void> {
+    const uid = cb.from.id;
+    const pack = this.storage.getPack(packId, uid);
+    if (!pack || !cb.message) {
+      await this.tg.answerCallbackQuery(cb.id, "Пак не найден", true);
+      return;
+    }
+    const set = await this.tg.getStickerSet(pack.short_name);
+    if (index < 0 || index >= set.stickers.length) {
+      await this.renderPackEditor(cb.message, uid, packId, page);
+      await this.tg.answerCallbackQuery(cb.id, "Элемент обновился — список синхронизирован");
+      return;
+    }
+    const item = set.stickers[index];
+    const banner: BannerName = pack.pack_type === "sticker" ? "sticker" : "emoji";
+    await this.bannerNav.editOrSendScreen(
+      cb.message,
+      banner,
+      packItemDetailCaption({
+        pack,
+        index,
+        total: set.stickers.length,
+        emoji: item.emoji || "⭐",
+        customEmojiId: item.custom_emoji_id,
+      }),
+      packItemDetailKb({
+        packId: pack.id,
+        index,
+        total: set.stickers.length,
+        page,
+        isSticker: pack.pack_type === "sticker",
+      }),
+    );
+    await this.tg.answerCallbackQuery(cb.id);
+  }
+
+  private async cbPackItemMove(
+    cb: TgCallbackQuery,
+    packId: number,
+    fromIdx: number,
+    toIdx: number,
+    page: number,
+  ): Promise<void> {
+    const uid = cb.from.id;
+    const pack = this.storage.getPack(packId, uid);
+    if (!pack || !cb.message) {
+      await this.tg.answerCallbackQuery(cb.id, "Пак не найден", true);
+      return;
+    }
+    const set = await this.tg.getStickerSet(pack.short_name);
+    if (fromIdx < 0 || fromIdx >= set.stickers.length) {
+      await this.tg.answerCallbackQuery(cb.id, "Элемент не найден", true);
+      return;
+    }
+    const clampedTo = Math.max(0, Math.min(set.stickers.length - 1, toIdx));
+    await this.tg.setStickerPositionInSet(set.stickers[fromIdx].file_id, clampedTo);
+
+    const updatedSet = await this.tg.getStickerSet(pack.short_name);
+    const emojiIds =
+      pack.pack_type !== "sticker"
+        ? updatedSet.stickers
+            .map((s) => s.custom_emoji_id)
+            .filter((id): id is string => Boolean(id))
+        : undefined;
+    this.storage.updatePackItems(pack.id, updatedSet.stickers.length, emojiIds);
+
+    const newPage = Math.floor(clampedTo / EDITOR_PAGE_SIZE);
+    const moved = updatedSet.stickers[clampedTo];
+    const banner: BannerName = pack.pack_type === "sticker" ? "sticker" : "emoji";
+    if (moved) {
+      await this.bannerNav.editOrSendScreen(
+        cb.message,
+        banner,
+        packItemDetailCaption({
+          pack,
+          index: clampedTo,
+          total: updatedSet.stickers.length,
+          emoji: moved.emoji || "⭐",
+          customEmojiId: moved.custom_emoji_id,
+        }),
+        packItemDetailKb({
+          packId: pack.id,
+          index: clampedTo,
+          total: updatedSet.stickers.length,
+          page: newPage,
+          isSticker: pack.pack_type === "sticker",
+        }),
+      );
+    } else {
+      await this.renderPackEditor(cb.message, uid, packId, page);
+    }
+    await this.tg.answerCallbackQuery(cb.id, `Перемещено на позицию #${clampedTo + 1}`);
+  }
+
+  private async cbPackItemTagPrompt(
+    cb: TgCallbackQuery,
+    packId: number,
+    index: number,
+    page: number,
+  ): Promise<void> {
+    const uid = cb.from.id;
+    const pack = this.storage.getPack(packId, uid);
+    if (!pack || !cb.message) {
+      await this.tg.answerCallbackQuery(cb.id, "Пак не найден", true);
+      return;
+    }
+    const prompt = await this.tg.sendMessage({
+      chatId: cb.message.chat.id,
+      text: `<blockquote>${E.EDIT_EMOJI.html()} Отправь новый обычный эмодзи-тег для элемента <b>#${index + 1}</b> (например, 🔥, 💎 или 😎):</blockquote>`,
+    });
+    this.storage.setFsmState(uid, "packs:waiting_item_tag", {
+      pack_id: packId,
+      item_index: index,
+      page,
+      prompt_message_id: prompt.message_id,
+    });
+    await this.tg.answerCallbackQuery(cb.id);
+  }
+
+  private async onPackItemTag(message: TgMessage, text: string): Promise<void> {
+    const uid = message.from!.id;
+    const { data } = this.storage.getFsm(uid);
+    const packId = typeof data.pack_id === "number" ? data.pack_id : null;
+    const index = typeof data.item_index === "number" ? data.item_index : 0;
+    const page = typeof data.page === "number" ? data.page : 0;
+
+    if (typeof data.prompt_message_id === "number") {
+      await this.tg.deleteMessage(message.chat.id, data.prompt_message_id);
+    }
+    await this.tg.deleteMessage(message.chat.id, message.message_id);
+    this.storage.clearFsm(uid);
+
+    if (!packId) return;
+    const pack = this.storage.getPack(packId, uid);
+    if (!pack) return;
+
+    const tag = extractEmojiTag(text, "⭐");
+    try {
+      const set = await this.tg.getStickerSet(pack.short_name);
+      const item = set.stickers[index];
+      if (!item) {
+        await this.tg.sendMessage({
+          chatId: message.chat.id,
+          text: `<blockquote>${E.WARNING.html()} Элемент #${index + 1} не найден в паке.</blockquote>`,
+        });
+        return;
+      }
+      await this.tg.setStickerEmojiList(item.file_id, [tag]);
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text: `<blockquote>${E.CHECK.html()} Тег элемента <b>#${index + 1}</b> обновлён на <b>${escapeHtml(tag)}</b>!</blockquote>`,
+        replyMarkup: packItemDetailKb({
+          packId: pack.id,
+          index,
+          total: set.stickers.length,
+          page,
+          isSticker: pack.pack_type === "sticker",
+        }),
+      });
+    } catch (err) {
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text: `<blockquote>${E.WARNING.html()} Не удалось обновить тег: <code>${escapeHtml(String(err))}</code></blockquote>`,
+      });
+    }
+  }
+
+  private async cbPackItemDelete(
+    cb: TgCallbackQuery,
+    packId: number,
+    index: number,
+    page: number,
+  ): Promise<void> {
+    const uid = cb.from.id;
+    const pack = this.storage.getPack(packId, uid);
+    if (!pack || !cb.message) {
+      await this.tg.answerCallbackQuery(cb.id, "Пак не найден", true);
+      return;
+    }
+    const set = await this.tg.getStickerSet(pack.short_name);
+    if (set.stickers.length <= 1) {
+      await this.tg.answerCallbackQuery(
+        cb.id,
+        "Нельзя удалить последний элемент — используй «Удалить весь пак».",
+        true,
+      );
+      return;
+    }
+    if (index < 0 || index >= set.stickers.length) {
+      await this.renderPackEditor(cb.message, uid, packId, page);
+      await this.tg.answerCallbackQuery(cb.id, "Список обновлён");
+      return;
+    }
+    await this.tg.deleteStickerFromSet(set.stickers[index].file_id);
+    await this.renderPackEditor(cb.message, uid, packId, page);
+    await this.tg.answerCallbackQuery(cb.id, `Элемент #${index + 1} удалён!`);
+  }
+
+  private async cbPackItemShow(
+    cb: TgCallbackQuery,
+    packId: number,
+    index: number,
+  ): Promise<void> {
+    const uid = cb.from.id;
+    const pack = this.storage.getPack(packId, uid);
+    if (!pack || !cb.message) {
+      await this.tg.answerCallbackQuery(cb.id, "Пак не найден", true);
+      return;
+    }
+    const set = await this.tg.getStickerSet(pack.short_name);
+    const item = set.stickers[index];
+    if (!item) {
+      await this.tg.answerCallbackQuery(cb.id, "Стикер не найден", true);
+      return;
+    }
+    await this.tg.sendSticker({ chatId: cb.message.chat.id, sticker: item.file_id });
+    await this.tg.answerCallbackQuery(cb.id, `Стикер #${index + 1} отправлен`);
+  }
+
+  private async cbPackThumbPrompt(cb: TgCallbackQuery, packId: number): Promise<void> {
+    const uid = cb.from.id;
+    const pack = this.storage.getPack(packId, uid);
+    if (!pack || !cb.message) {
+      await this.tg.answerCallbackQuery(cb.id, "Пак не найден", true);
+      return;
+    }
+    this.storage.setFsmState(uid, "packs:waiting_thumb", {
+      thumb_pack_id: packId,
+      panel_message_id: cb.message.message_id,
+    });
+    const banner: BannerName =
+      pack.pack_type === "puzzle" ? "puzzle" : pack.pack_type === "emoji" ? "emoji" : "sticker";
+    await this.bannerNav.editOrSendScreen(
+      cb.message,
+      banner,
+      packThumbPromptCaption(pack),
+      packThumbPromptKb(packId),
+    );
+    await this.tg.answerCallbackQuery(cb.id);
+  }
+
+  private async onPackThumbImage(message: TgMessage): Promise<void> {
+    const uid = message.from!.id;
+    const { data } = this.storage.getFsm(uid);
+    const packId = typeof data.thumb_pack_id === "number" ? data.thumb_pack_id : null;
+    if (!packId) {
+      this.storage.clearFsm(uid);
+      return;
+    }
+    const pack = this.storage.getPack(packId, uid);
+    if (!pack) {
+      this.storage.clearFsm(uid);
+      return;
+    }
+
+    const extracted = await this.extractImageFromMessage(message, true);
+    if (extracted.error || !extracted.rawBytes) {
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text: `<blockquote>${E.WARNING.html()} ${extracted.error ?? "Не удалось прочитать картинку."}</blockquote>`,
+      });
+      return;
+    }
+
+    try {
+      const thumbAsset = await makeCustomEmoji(extracted.rawBytes, {
+        fitMode: "fit",
+        sharpen: true,
+        stem: "thumb",
+      });
+      await this.tg.setStickerSetThumbnail({
+        name: pack.short_name,
+        userId: uid,
+        thumbnail: {
+          bytes: thumbAsset.data,
+          filename: thumbAsset.filename,
+          contentType: thumbAsset.mimeExt === "png" ? "image/png" : "image/webp",
+        },
+        format: "static",
+      });
+      this.storage.clearFsm(uid);
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text: `<blockquote>${E.CHECK.html()} Обложка пака «<b>${escapeHtml(pack.title)}</b>» успешно обновлена!</blockquote>`,
+        replyMarkup: packDetailKb(pack),
+      });
+    } catch (err) {
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text: `<blockquote>${E.WARNING.html()} Не удалось установить обложку: <code>${escapeHtml(String(err))}</code></blockquote>`,
+      });
+    }
+  }
+
+  private async cbPackThumbClear(cb: TgCallbackQuery, packId: number): Promise<void> {
+    const uid = cb.from.id;
+    const pack = this.storage.getPack(packId, uid);
+    if (!pack || !cb.message) {
+      await this.tg.answerCallbackQuery(cb.id, "Пак не найден", true);
+      return;
+    }
+    try {
+      await this.tg.setStickerSetThumbnail({
+        name: pack.short_name,
+        userId: uid,
+        format: "static",
+      });
+      this.storage.clearFsm(uid);
+      const banner: BannerName =
+        pack.pack_type === "puzzle" ? "puzzle" : pack.pack_type === "emoji" ? "emoji" : "sticker";
+      await this.bannerNav.editOrSendScreen(
+        cb.message,
+        banner,
+        packDetailCaption(pack),
+        packDetailKb(pack),
+      );
+      await this.tg.answerCallbackQuery(cb.id, "Обложка сброшена к стандартной!");
+    } catch (err) {
+      await this.tg.answerCallbackQuery(
+        cb.id,
+        `Ошибка сброса обложки: ${String(err).slice(0, 120)}`,
+        true,
+      );
     }
   }
 
@@ -2263,5 +3458,406 @@ export class BotEngine {
         text: `<blockquote>${E.WARNING.html()} Не удалось переименовать пак: <code>${escapeHtml(String(err))}</code></blockquote>`,
       });
     }
+  }
+
+  // --- Admin Dashboard (Monetization, Dynamic Sponsors & Broadcasts) ---
+
+  private async renderAdminHome(chatId: number, editMessageId: number | null): Promise<void> {
+    const stats = this.storage.getGlobalStats();
+    const { enabled, channels } = this.getEffectiveRequiredChannels();
+    const text = adminHomeCaption(stats, enabled, channels.length);
+    const kb = adminHomeKb({
+      opEnabled: enabled,
+      channelsCount: channels.length,
+      hasActiveBroadcast: stats.hasActiveBroadcast,
+    });
+    if (editMessageId) {
+      try {
+        await this.tg.editMessageText({ chatId, messageId: editMessageId, text, replyMarkup: kb });
+        return;
+      } catch {
+        // fall through to sendMessage
+      }
+    }
+    await this.tg.sendMessage({ chatId, text, replyMarkup: kb });
+  }
+
+  private async renderAdminSponsors(
+    chatId: number,
+    editMessageId: number | null,
+    checkNotes?: string[],
+  ): Promise<void> {
+    const { enabled, channels, isCustom } = this.getEffectiveRequiredChannels();
+    const text = adminSponsorsCaption(enabled, channels, checkNotes);
+    const kb = adminSponsorsKb({ enabled, channels, isCustom });
+    if (editMessageId) {
+      try {
+        await this.tg.editMessageText({ chatId, messageId: editMessageId, text, replyMarkup: kb });
+        return;
+      } catch {
+        // fall through to sendMessage
+      }
+    }
+    await this.tg.sendMessage({ chatId, text, replyMarkup: kb });
+  }
+
+  private async cbAdminRoute(cb: TgCallbackQuery, data: string): Promise<void> {
+    const uid = cb.from.id;
+    if (!this.adminIds.has(uid)) {
+      await this.tg.answerCallbackQuery(cb.id, "Доступ только для администратора", true);
+      return;
+    }
+    const msg = cb.message;
+    if (!msg) {
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+
+    if (data === "adm:home") {
+      this.storage.clearFsm(uid);
+      await this.renderAdminHome(msg.chat.id, msg.message_id);
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+
+    if (data === "adm:sponsors") {
+      this.storage.clearFsm(uid);
+      await this.renderAdminSponsors(msg.chat.id, msg.message_id);
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+
+    if (data === "adm:sp:toggle") {
+      const { enabled } = this.getEffectiveRequiredChannels();
+      this.storage.setRequiredChannelsEnabled(!enabled);
+      await this.renderAdminSponsors(msg.chat.id, msg.message_id);
+      await this.tg.answerCallbackQuery(
+        cb.id,
+        !enabled ? "Обязательная подписка включена" : "Обязательная подписка выключена",
+      );
+      return;
+    }
+
+    if (data === "adm:sp:add") {
+      this.storage.setFsmState(uid, "admin:waiting_sponsor_channel", {
+        panel_message_id: msg.message_id,
+      });
+      await this.tg.sendMessage({
+        chatId: msg.chat.id,
+        text: adminAddSponsorPromptCaption(),
+        replyMarkup: {
+          inline_keyboard: [[{ text: "Отмена", callback_data: "adm:sponsors", style: "danger" }]],
+        },
+      });
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+
+    if (data.startsWith("adm:sp:del:")) {
+      const idx = Number(data.split(":")[3]);
+      const { channels } = this.getEffectiveRequiredChannels();
+      if (!Number.isInteger(idx) || idx < 0 || idx >= channels.length) {
+        await this.tg.answerCallbackQuery(cb.id, "Канал не найден", true);
+        return;
+      }
+      const removed = channels[idx];
+      const next = channels.filter((_, i) => i !== idx);
+      this.storage.setDynamicRequiredChannels(next);
+      await this.renderAdminSponsors(msg.chat.id, msg.message_id);
+      await this.tg.answerCallbackQuery(cb.id, `Удалён: ${removed.title}`);
+      return;
+    }
+
+    if (data === "adm:sp:reset") {
+      this.storage.resetDynamicRequiredChannels();
+      await this.renderAdminSponsors(msg.chat.id, msg.message_id);
+      await this.tg.answerCallbackQuery(cb.id, "Каналы сброшены к стандартным");
+      return;
+    }
+
+    if (data === "adm:sp:check") {
+      const { channels } = this.getEffectiveRequiredChannels();
+      const me = await this.tg.getMe();
+      const notes = await Promise.all(
+        channels.map(async (ch) => {
+          try {
+            const member = await this.tg.getChatMember(ch.chatId, me.id);
+            if (member.status === "administrator" || member.status === "creator") {
+              return "✅ бот админ";
+            }
+            return `⚠️ статус: ${escapeHtml(member.status)} (нужен админ)`;
+          } catch (err) {
+            const desc = err instanceof TelegramApiError ? err.description : String(err);
+            return `❌ нет доступа (${escapeHtml(desc.slice(0, 40))})`;
+          }
+        }),
+      );
+      await this.renderAdminSponsors(msg.chat.id, msg.message_id, notes);
+      await this.tg.answerCallbackQuery(cb.id, "Права проверены!");
+      return;
+    }
+
+    if (data === "adm:bcast:start") {
+      const active = this.storage.getActiveBroadcastJob();
+      if (active) {
+        await this.tg.answerCallbackQuery(cb.id, "Рассылка уже запущена!", true);
+        return;
+      }
+      const stats = this.storage.getGlobalStats();
+      this.storage.setFsmState(uid, "admin:waiting_broadcast_post", {});
+      await this.tg.sendMessage({
+        chatId: msg.chat.id,
+        text: adminBroadcastPromptCaption(stats.usersTotal),
+        replyMarkup: {
+          inline_keyboard: [[{ text: "Отмена", callback_data: "adm:home", style: "danger" }]],
+        },
+      });
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+
+    if (data === "adm:bcast:btn") {
+      const fsm = this.storage.getFsm(uid);
+      if (typeof fsm.data.bcast_message_id !== "number") {
+        await this.tg.answerCallbackQuery(cb.id, "Сначала отправь сообщение для рассылки", true);
+        return;
+      }
+      this.storage.setFsmState(uid, "admin:waiting_broadcast_button", fsm.data);
+      await this.tg.sendMessage({
+        chatId: msg.chat.id,
+        text:
+          `<blockquote>${E.LINK.html()} Пришли URL-кнопку в формате:\n` +
+          `<code>Текст кнопки | https://t.me/channel</code>\n\n` +
+          `Или отправь <code>удалить</code>, чтобы убрать кнопку.</blockquote>`,
+      });
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+
+    if (data === "adm:bcast:go") {
+      await this.cbAdminBroadcastGo(cb);
+      return;
+    }
+
+    if (data === "adm:bcast:stop") {
+      await this.cbAdminBroadcastStop(cb);
+      return;
+    }
+
+    await this.tg.answerCallbackQuery(cb.id);
+  }
+
+  private async onAdminAddSponsorChannel(message: TgMessage, text: string): Promise<void> {
+    const uid = message.from!.id;
+    const parsed = parseRequiredChannels(text);
+    if (parsed.length === 0) {
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text:
+          `<blockquote>${E.WARNING.html()} Не удалось распознать канал.\n` +
+          `Пример: <code>@channel</code>, <code>@channel | Название</code> или <code>-100123456 | Спонсор | https://t.me/+invite</code></blockquote>`,
+      });
+      return;
+    }
+
+    const me = await this.tg.getMe();
+    const { channels: current } = this.getEffectiveRequiredChannels();
+    const updated = [...current];
+    const warnings: string[] = [];
+
+    for (const ch of parsed) {
+      let resolvedTitle = ch.title;
+      // Auto-fetch readable channel title if user didn't pass custom title
+      if (resolvedTitle === ch.chatId) {
+        try {
+          const info = await this.tg.getChat(ch.chatId);
+          if (info.title) resolvedTitle = info.title.slice(0, 40);
+        } catch {
+          // keep default title
+        }
+      }
+      try {
+        const m = await this.tg.getChatMember(ch.chatId, me.id);
+        if (m.status !== "administrator" && m.status !== "creator") {
+          warnings.push(`⚠️ В ${escapeHtml(ch.chatId)} бот пока не админ (подписки не будут проверяться).`);
+        }
+      } catch {
+        warnings.push(`⚠️ Бот не видит ${escapeHtml(ch.chatId)} — добавь бота в админы канала!`);
+      }
+
+      const nextItem: RequiredChannel = {
+        chatId: ch.chatId,
+        title: resolvedTitle,
+        url: ch.url,
+      };
+      const existingIdx = updated.findIndex(
+        (item) => item.chatId.toLowerCase() === ch.chatId.toLowerCase(),
+      );
+      if (existingIdx >= 0) {
+        updated[existingIdx] = nextItem;
+      } else {
+        updated.push(nextItem);
+      }
+    }
+
+    this.storage.setDynamicRequiredChannels(updated);
+    this.storage.clearFsm(uid);
+
+    if (warnings.length > 0) {
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text: `<blockquote>${warnings.join("\n")}</blockquote>`,
+      });
+    }
+    await this.renderAdminSponsors(message.chat.id, null);
+  }
+
+  private async onAdminBroadcastPost(message: TgMessage): Promise<void> {
+    const uid = message.from!.id;
+    const stats = this.storage.getGlobalStats();
+    this.storage.setFsmState(uid, "admin:confirm_broadcast", {
+      bcast_from_chat_id: message.chat.id,
+      bcast_message_id: message.message_id,
+      bcast_btn_text: null,
+      bcast_btn_url: null,
+    });
+    await this.tg.sendMessage({
+      chatId: message.chat.id,
+      text: adminBroadcastConfirmCaption(stats.usersTotal, null, null),
+      replyMarkup: adminBroadcastConfirmKb(false),
+    });
+  }
+
+  private async onAdminBroadcastButton(message: TgMessage, text: string): Promise<void> {
+    const uid = message.from!.id;
+    const fsm = this.storage.getFsm(uid);
+    const trimmed = text.trim();
+    let btnText: string | null = null;
+    let btnUrl: string | null = null;
+
+    if (!["удалить", "убрать", "clear", "-"].includes(trimmed.toLowerCase())) {
+      const parts = trimmed.split("|").map((s) => s.trim());
+      if (parts.length < 2 || !/^https?:\/\//i.test(parts[1])) {
+        await this.tg.sendMessage({
+          chatId: message.chat.id,
+          text: `<blockquote>${E.WARNING.html()} Неверный формат. Используй: <code>Текст кнопки | https://t.me/...</code></blockquote>`,
+        });
+        return;
+      }
+      btnText = parts[0].slice(0, 48);
+      btnUrl = parts[1];
+    }
+
+    this.storage.setFsmState(uid, "admin:confirm_broadcast", {
+      ...fsm.data,
+      bcast_btn_text: btnText,
+      bcast_btn_url: btnUrl,
+    });
+    const stats = this.storage.getGlobalStats();
+    await this.tg.sendMessage({
+      chatId: message.chat.id,
+      text: adminBroadcastConfirmCaption(stats.usersTotal, btnText, btnUrl),
+      replyMarkup: adminBroadcastConfirmKb(Boolean(btnText && btnUrl)),
+    });
+  }
+
+  private async cbAdminBroadcastGo(cb: TgCallbackQuery): Promise<void> {
+    const uid = cb.from.id;
+    const msg = cb.message;
+    if (!msg) {
+      await this.tg.answerCallbackQuery(cb.id);
+      return;
+    }
+    if (this.storage.getActiveBroadcastJob()) {
+      await this.tg.answerCallbackQuery(cb.id, "Рассылка уже идёт!", true);
+      return;
+    }
+    const { data } = this.storage.getFsm(uid);
+    const fromChatId = typeof data.bcast_from_chat_id === "number" ? data.bcast_from_chat_id : null;
+    const messageId = typeof data.bcast_message_id === "number" ? data.bcast_message_id : null;
+    if (!fromChatId || !messageId) {
+      await this.tg.answerCallbackQuery(cb.id, "Пост рассылки устарел — создай заново", true);
+      return;
+    }
+
+    const total = this.storage.getGlobalStats().usersTotal;
+    if (total <= 0) {
+      await this.tg.answerCallbackQuery(cb.id, "В базе пока нет пользователей", true);
+      return;
+    }
+
+    await this.tg.answerCallbackQuery(cb.id, "Запускаю рассылку!");
+    const progressMsg = await this.tg.sendMessage({
+      chatId: msg.chat.id,
+      text: `<blockquote>${E.LOADING.html()} Запускаю рассылку на <b>${total}</b> пользователей…</blockquote>`,
+      replyMarkup: {
+        inline_keyboard: [
+          [{ text: "Остановить рассылку", callback_data: "adm:bcast:stop", style: "danger" }],
+        ],
+      },
+    });
+
+    this.storage.clearFsm(uid);
+    const job: BuildJob = {
+      id: `bcast_${uid}_${Date.now()}`,
+      userId: uid,
+      chatId: msg.chat.id,
+      kind: "broadcast",
+      phase: "upload",
+      progressMessageId: progressMsg.message_id,
+      animated: true,
+      effectKey: "off",
+      fallbackEmoji: "📢",
+      totalItems: total,
+      processedCount: 0,
+      uploadedFileIds: [],
+      appendIndex: 0,
+      retries: 0,
+      createdAt: Date.now(),
+      broadcastFromChatId: fromChatId,
+      broadcastMessageId: messageId,
+      broadcastButtonText: typeof data.bcast_btn_text === "string" ? data.bcast_btn_text : null,
+      broadcastButtonUrl: typeof data.bcast_btn_url === "string" ? data.bcast_btn_url : null,
+      broadcastCursorUserId: 0,
+      broadcastTotal: total,
+      broadcastSent: 0,
+      broadcastBlocked: 0,
+      broadcastFailed: 0,
+    };
+    this.storage.saveJob(job);
+    await this.scheduleAlarm(50);
+  }
+
+  private async cbAdminBroadcastStop(cb: TgCallbackQuery): Promise<void> {
+    const active = this.storage.getActiveBroadcastJob();
+    const stoppedCount = this.storage.cancelBroadcastJobs();
+    if (stoppedCount === 0) {
+      await this.tg.answerCallbackQuery(cb.id, "Активной рассылки нет");
+      if (cb.message) await this.renderAdminHome(cb.message.chat.id, cb.message.message_id);
+      return;
+    }
+    const sent = active?.broadcastSent ?? 0;
+    const blocked = active?.broadcastBlocked ?? 0;
+    if (cb.message) {
+      const stopText =
+        `${E.WARNING.html()} <b>Рассылка остановлена администратором.</b>\n\n` +
+        `<blockquote>${E.CHECK.html()} Успело дойти: <b>${sent}</b>\n` +
+        `${E.CROSS.html()} Блок / удалены: <b>${blocked}</b></blockquote>`;
+      try {
+        await this.tg.editMessageText({
+          chatId: cb.message.chat.id,
+          messageId: cb.message.message_id,
+          text: stopText,
+          replyMarkup: {
+            inline_keyboard: [
+              [{ text: "В админ-панель", callback_data: "adm:home", style: "primary" }],
+            ],
+          },
+        });
+      } catch {
+        await this.tg.sendMessage({ chatId: cb.message.chat.id, text: stopText });
+      }
+    }
+    await this.tg.answerCallbackQuery(cb.id, "Рассылка остановлена");
   }
 }

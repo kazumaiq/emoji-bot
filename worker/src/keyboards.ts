@@ -1,6 +1,7 @@
 /** Telegram Bot API 9.4/9.5 keyboards with custom emoji icons, colors, and safe non-Premium fallback. */
 
 import { E, EFFECTS, fallbackForEmojiId, type PremiumEmoji } from "./emojis.ts";
+import { BANNER_STYLE_ORDER, BANNER_STYLES, type BannerStyleKey } from "./text_banner.ts";
 import {
   packGridLabel,
   packUrl,
@@ -10,6 +11,7 @@ import {
   type InlineKeyboardButton,
   type InlineKeyboardMarkup,
   type PackRecord,
+  type RequiredChannel,
   type SeamMode,
   type UserProfile,
 } from "./types.ts";
@@ -19,6 +21,8 @@ export function btn(
   opts: {
     callbackData?: string;
     url?: string;
+    switchInlineQuery?: string;
+    switchInlineQueryCurrentChat?: string;
     icon?: PremiumEmoji;
     style?: ButtonStyle;
   } = {},
@@ -26,6 +30,10 @@ export function btn(
   const button: InlineKeyboardButton = { text };
   if (opts.callbackData !== undefined) button.callback_data = opts.callbackData;
   if (opts.url !== undefined) button.url = opts.url;
+  if (opts.switchInlineQuery !== undefined) button.switch_inline_query = opts.switchInlineQuery;
+  if (opts.switchInlineQueryCurrentChat !== undefined) {
+    button.switch_inline_query_current_chat = opts.switchInlineQueryCurrentChat;
+  }
   if (opts.icon !== undefined) button.icon_custom_emoji_id = opts.icon.id;
   if (opts.style !== undefined) button.style = opts.style;
   return button;
@@ -41,6 +49,12 @@ export function stripKeyboardExtras(markup: InlineKeyboardMarkup): InlineKeyboar
         const clean: InlineKeyboardButton = { text };
         if (button.callback_data !== undefined) clean.callback_data = button.callback_data;
         if (button.url !== undefined) clean.url = button.url;
+        if (button.switch_inline_query !== undefined) {
+          clean.switch_inline_query = button.switch_inline_query;
+        }
+        if (button.switch_inline_query_current_chat !== undefined) {
+          clean.switch_inline_query_current_chat = button.switch_inline_query_current_chat;
+        }
         return clean;
       }),
     ),
@@ -50,7 +64,10 @@ export function stripKeyboardExtras(markup: InlineKeyboardMarkup): InlineKeyboar
 export function mainMenuKb(): InlineKeyboardMarkup {
   return {
     inline_keyboard: [
-      [btn("Сделать пазл", { callbackData: "mode:puzzle", icon: E.PUZZLE, style: "primary" })],
+      [
+        btn("Сделать пазл", { callbackData: "mode:puzzle", icon: E.PUZZLE, style: "primary" }),
+        btn("Текст-баннер", { callbackData: "mode:banner", icon: E.TEXT_SPARKLE, style: "primary" }),
+      ],
       [
         btn("Премиум эмодзи", { callbackData: "mode:emoji", icon: E.SMILE_SPARKLE }),
         btn("Стикерпак", { callbackData: "mode:sticker", icon: E.STICKER }),
@@ -78,6 +95,27 @@ export function quickImageKb(): InlineKeyboardMarkup {
         btn("Премиум эмодзи", { callbackData: "quick:emoji", icon: E.SMILE_SPARKLE }),
         btn("В стикерпак", { callbackData: "quick:sticker", icon: E.STICKER }),
       ],
+      [btn("Отмена", { callbackData: "nav:home", icon: E.CROSS, style: "danger" })],
+    ],
+  };
+}
+
+export function quickAlbumKb(count: number): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        btn(`Эмодзи-пак (${count})`, {
+          callbackData: "quick:album_emoji",
+          icon: E.SMILE_SPARKLE,
+          style: "primary",
+        }),
+        btn(`Стикерпак (${count})`, {
+          callbackData: "quick:album_sticker",
+          icon: E.STICKER,
+          style: "primary",
+        }),
+      ],
+      [btn("Пазл (из 1-го фото)", { callbackData: "quick:puzzle", icon: E.PUZZLE })],
       [btn("Отмена", { callbackData: "nav:home", icon: E.CROSS, style: "danger" })],
     ],
   };
@@ -156,6 +194,13 @@ export function puzzleDoneKb(pack: PackRecord): InlineKeyboardMarkup {
           url: packUrl(pack),
           icon: E.ADD_MORE,
           style: "primary",
+        }),
+      ],
+      [
+        btn("Отправить в любой чат", {
+          switchInlineQuery: pack.title.slice(0, 24),
+          icon: E.SHARE,
+          style: "success",
         }),
       ],
       [
@@ -401,37 +446,374 @@ export function packDetailKb(
   ];
   if (pack.pack_type === "puzzle") {
     rows.push([
-      btn("Отправить пазл в чат", {
+      btn("Отправить пазл", {
         callbackData: `pack:sendpuzzle:${pack.id}`,
         icon: E.PUZZLE,
         style: "success",
       }),
+      btn("В другой чат", {
+        switchInlineQuery: pack.title.slice(0, 24),
+        icon: E.SHARE,
+      }),
+    ]);
+    rows.push([
       btn("HTML-код", { callbackData: `pack:code:${pack.id}`, icon: E.CODE }),
+      btn("Обложка пака", { callbackData: `pack:thumb:${pack.id}`, icon: E.PHOTO }),
     ]);
   } else if (pack.pack_type === "emoji") {
     rows.push([
-      btn("Добавить эмодзи", {
+      btn("Добавить ещё", {
         callbackData: `emj:use:${pack.id}`,
         icon: E.ADD_MORE,
         style: "success",
       }),
+      btn("Редактор пака", {
+        callbackData: `pack:edit:${pack.id}:0`,
+        icon: E.SLIDERS,
+        style: "primary",
+      }),
+    ]);
+    rows.push([
+      btn("Обложка пака", { callbackData: `pack:thumb:${pack.id}`, icon: E.PHOTO }),
+      btn("Переименовать", { callbackData: `pack:rename:${pack.id}`, icon: E.EDIT }),
     ]);
   } else {
     rows.push([
-      btn("Добавить стикеры", {
+      btn("Добавить ещё", {
         callbackData: `stk:use:${pack.id}`,
         icon: E.ADD_MORE,
         style: "success",
+      }),
+      btn("Редактор пака", {
+        callbackData: `pack:edit:${pack.id}:0`,
+        icon: E.SLIDERS,
+        style: "primary",
+      }),
+    ]);
+    rows.push([
+      btn("Обложка пака", { callbackData: `pack:thumb:${pack.id}`, icon: E.PHOTO }),
+      btn("Переименовать", { callbackData: `pack:rename:${pack.id}`, icon: E.EDIT }),
+    ]);
+  }
+
+  if (pack.pack_type === "puzzle") {
+    rows.push([
+      btn("Переименовать", { callbackData: `pack:rename:${pack.id}`, icon: E.EDIT }),
+      btn("Удалить", { callbackData: `pack:delask:${pack.id}`, icon: E.TRASH, style: "danger" }),
+    ]);
+  } else {
+    rows.push([
+      btn("Удалить пак", { callbackData: `pack:delask:${pack.id}`, icon: E.TRASH, style: "danger" }),
+    ]);
+  }
+
+  rows.push([btn("К списку", { callbackData: `packs:${backFilter}:${backPage}`, icon: E.BACK })]);
+  return { inline_keyboard: rows };
+}
+
+export function packEditorKb(params: {
+  pack: PackRecord;
+  items: Array<{ index: number; emoji: string }>;
+  page: number;
+  totalPages: number;
+}): InlineKeyboardMarkup {
+  const { pack, items, page, totalPages } = params;
+  const rows: InlineKeyboardButton[][] = [];
+
+  for (let i = 0; i < items.length; i += 2) {
+    const pair = items.slice(i, i + 2).map((item) =>
+      btn(`#${item.index + 1} ${item.emoji || "⭐"}`, {
+        callbackData: `pack:item:${pack.id}:${item.index}:${page}`,
+      }),
+    );
+    rows.push(pair);
+  }
+
+  if (totalPages > 1) {
+    const navRow: InlineKeyboardButton[] = [];
+    if (page > 0) {
+      navRow.push(
+        btn("Назад", { callbackData: `pack:edit:${pack.id}:${page - 1}`, icon: E.BACK }),
+      );
+    }
+    if (page + 1 < totalPages) {
+      navRow.push(
+        btn("Дальше", { callbackData: `pack:edit:${pack.id}:${page + 1}`, icon: E.SEND }),
+      );
+    }
+    if (navRow.length > 0) rows.push(navRow);
+  }
+
+  rows.push([
+    btn("Обложка пака", { callbackData: `pack:thumb:${pack.id}`, icon: E.PHOTO }),
+    btn("К паку", { callbackData: `pack:view:${pack.id}:all:0`, icon: E.BACK }),
+  ]);
+  return { inline_keyboard: rows };
+}
+
+export function packItemDetailKb(params: {
+  packId: number;
+  index: number;
+  total: number;
+  page: number;
+  isSticker: boolean;
+}): InlineKeyboardMarkup {
+  const { packId, index, total, page, isSticker } = params;
+  const rows: InlineKeyboardButton[][] = [];
+
+  if (total > 1) {
+    const moveRow: InlineKeyboardButton[] = [];
+    if (index > 0) {
+      moveRow.push(
+        btn("В начало #1", {
+          callbackData: `pack:itemmove:${packId}:${index}:0:${page}`,
+          icon: E.UPLOAD,
+        }),
+      );
+      moveRow.push(
+        btn("← Выше", {
+          callbackData: `pack:itemmove:${packId}:${index}:${index - 1}:${page}`,
+        }),
+      );
+    }
+    if (index < total - 1) {
+      moveRow.push(
+        btn("Ниже →", {
+          callbackData: `pack:itemmove:${packId}:${index}:${index + 1}:${page}`,
+        }),
+      );
+    }
+    if (moveRow.length > 0) rows.push(moveRow);
+  }
+
+  const actionRow: InlineKeyboardButton[] = [
+    btn("Сменить тег", {
+      callbackData: `pack:itemtag:${packId}:${index}:${page}`,
+      icon: E.EDIT_EMOJI,
+      style: "primary",
+    }),
+  ];
+  if (isSticker) {
+    actionRow.push(
+      btn("Показать стикер", {
+        callbackData: `pack:itemshow:${packId}:${index}:${page}`,
+        icon: E.EYE,
+      }),
+    );
+  }
+  rows.push(actionRow);
+
+  if (total > 1) {
+    rows.push([
+      btn("Удалить элемент", {
+        callbackData: `pack:itemdel:${packId}:${index}:${page}`,
+        icon: E.TRASH,
+        style: "danger",
+      }),
+    ]);
+  } else {
+    rows.push([
+      btn("Удалить весь пак", {
+        callbackData: `pack:delask:${packId}`,
+        icon: E.TRASH,
+        style: "danger",
       }),
     ]);
   }
 
   rows.push([
-    btn("Переименовать", { callbackData: `pack:rename:${pack.id}`, icon: E.EDIT }),
-    btn("Удалить", { callbackData: `pack:delask:${pack.id}`, icon: E.TRASH, style: "danger" }),
+    btn("К редактору", {
+      callbackData: `pack:edit:${packId}:${page}`,
+      icon: E.BACK,
+    }),
   ]);
-  rows.push([btn("К списку", { callbackData: `packs:${backFilter}:${backPage}`, icon: E.BACK })]);
   return { inline_keyboard: rows };
+}
+
+export function packThumbPromptKb(packId: number): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        btn("Сбросить обложку", {
+          callbackData: `pack:thumbclear:${packId}`,
+          icon: E.TRASH,
+          style: "danger",
+        }),
+      ],
+      [btn("К паку", { callbackData: `pack:view:${packId}:all:0`, icon: E.BACK })],
+    ],
+  };
+}
+
+export function bannerStudioKb(params: {
+  style: BannerStyleKey;
+  cols: number;
+  rows: number;
+  seamMode: SeamMode;
+}): InlineKeyboardMarkup {
+  const { style, cols, rows, seamMode } = params;
+  const styleBtn = (key: BannerStyleKey): InlineKeyboardButton => {
+    const active = style === key;
+    return btn(BANNER_STYLES[key].shortLabel, {
+      callbackData: `bnr:style:${key}`,
+      icon: active ? E.CHECK : E.BRUSH_SPARKLE,
+      style: active ? "primary" : undefined,
+    });
+  };
+  const gridBtn = (c: number, r: number): InlineKeyboardButton => {
+    const active = cols === c && rows === r;
+    return btn(`${c}×${r}`, {
+      callbackData: `bnr:grid:${c}:${r}`,
+      icon: active ? E.CHECK : E.GRID,
+      style: active ? "primary" : undefined,
+    });
+  };
+
+  const seamTxt =
+    seamMode === "ios_fix"
+      ? "Швы: iOS"
+      : seamMode === "seamless"
+        ? "Швы: ПК"
+        : "Швы: 3px";
+
+  const row2Grids: InlineKeyboardButton[] = [gridBtn(4, 2), gridBtn(5, 2)];
+  if (rows > 1) {
+    row2Grids.push(btn(seamTxt, { callbackData: "bnr:toggle:seam", icon: E.SHAPES }));
+  }
+
+  return {
+    inline_keyboard: [
+      [
+        btn(`Собрать баннер ${cols}×${rows} (${cols * rows})`, {
+          callbackData: "bnr:build",
+          icon: E.BOLT,
+          style: "success",
+        }),
+      ],
+      BANNER_STYLE_ORDER.slice(0, 3).map(styleBtn),
+      BANNER_STYLE_ORDER.slice(3, 6).map(styleBtn),
+      [gridBtn(3, 1), gridBtn(4, 1), gridBtn(5, 1), gridBtn(6, 1)],
+      row2Grids,
+      [
+        btn("Другой текст", { callbackData: "bnr:text", icon: E.KEYBOARD }),
+        btn("Название", { callbackData: "bnr:title", icon: E.PENCIL }),
+      ],
+      [btn("В меню", { callbackData: "nav:home", icon: E.BACK })],
+    ],
+  };
+}
+
+export function adminHomeKb(params: {
+  opEnabled: boolean;
+  channelsCount: number;
+  hasActiveBroadcast: boolean;
+}): InlineKeyboardMarkup {
+  const opStatus = params.opEnabled ? `Вкл · ${params.channelsCount}` : "Выкл";
+  const rows: InlineKeyboardButton[][] = [
+    [
+      btn(`Спонсоры / ОП (${opStatus})`, {
+        callbackData: "adm:sponsors",
+        icon: E.SHIELD_CHECK,
+        style: "primary",
+      }),
+    ],
+  ];
+  if (params.hasActiveBroadcast) {
+    rows.push([
+      btn("Остановить рассылку", {
+        callbackData: "adm:bcast:stop",
+        icon: E.CROSS,
+        style: "danger",
+      }),
+    ]);
+  } else {
+    rows.push([
+      btn("Сделать рассылку", {
+        callbackData: "adm:bcast:start",
+        icon: E.SEND,
+        style: "success",
+      }),
+    ]);
+  }
+  rows.push([
+    btn("Обновить", { callbackData: "adm:home", icon: E.REPEAT }),
+    btn("В меню", { callbackData: "nav:home", icon: E.HOME }),
+  ]);
+  return { inline_keyboard: rows };
+}
+
+export function adminSponsorsKb(params: {
+  enabled: boolean;
+  channels: RequiredChannel[];
+  isCustom: boolean;
+}): InlineKeyboardMarkup {
+  const rows: InlineKeyboardButton[][] = [
+    [
+      btn(params.enabled ? "ОП включена (нажми выкл)" : "ОП выключена (нажми вкл)", {
+        callbackData: "adm:sp:toggle",
+        icon: params.enabled ? E.CHECK : E.CROSS,
+        style: params.enabled ? "success" : "danger",
+      }),
+    ],
+    [
+      btn("Добавить канал", {
+        callbackData: "adm:sp:add",
+        icon: E.ADD_MORE,
+        style: "primary",
+      }),
+      btn("Проверить права", {
+        callbackData: "adm:sp:check",
+        icon: E.VERIFIED,
+      }),
+    ],
+  ];
+
+  params.channels.forEach((ch, idx) => {
+    const label = ch.title.length <= 24 ? ch.title : `${ch.title.slice(0, 23)}…`;
+    rows.push([
+      btn(`Удалить: ${label}`, {
+        callbackData: `adm:sp:del:${idx}`,
+        icon: E.TRASH,
+        style: "danger",
+      }),
+    ]);
+  });
+
+  const footer: InlineKeyboardButton[] = [];
+  if (params.isCustom) {
+    footer.push(btn("Сброс к дефолту", { callbackData: "adm:sp:reset", icon: E.REPEAT }));
+  }
+  footer.push(btn("В админку", { callbackData: "adm:home", icon: E.BACK }));
+  rows.push(footer);
+  return { inline_keyboard: rows };
+}
+
+export function adminBroadcastConfirmKb(hasButton: boolean): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        btn("Запустить рассылку", {
+          callbackData: "adm:bcast:go",
+          icon: E.BOLT,
+          style: "success",
+        }),
+      ],
+      [
+        btn(hasButton ? "Изменить URL-кнопку" : "Добавить URL-кнопку", {
+          callbackData: "adm:bcast:btn",
+          icon: E.LINK,
+          style: "primary",
+        }),
+      ],
+      [
+        btn("Отмена", {
+          callbackData: "adm:home",
+          icon: E.CROSS,
+          style: "danger",
+        }),
+      ],
+    ],
+  };
 }
 
 export function packDeleteConfirmKb(packId: number): InlineKeyboardMarkup {

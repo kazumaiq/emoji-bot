@@ -177,6 +177,7 @@ export interface TgSticker {
   height: number;
   is_animated?: boolean;
   is_video?: boolean;
+  emoji?: string;
   custom_emoji_id?: string;
   file_size?: number;
 }
@@ -191,6 +192,7 @@ export interface TgMessage {
   from?: TgUser;
   chat: TgChat;
   date: number;
+  media_group_id?: string;
   text?: string;
   caption?: string;
   photo?: TgPhotoSize[];
@@ -207,16 +209,27 @@ export interface TgCallbackQuery {
   data?: string;
 }
 
+export interface TgInlineQuery {
+  id: string;
+  from: TgUser;
+  query: string;
+  offset: string;
+  chat_type?: string;
+}
+
 export interface TgUpdate {
   update_id: number;
   message?: TgMessage;
   callback_query?: TgCallbackQuery;
+  inline_query?: TgInlineQuery;
 }
 
 export interface InlineKeyboardButton {
   text: string;
   callback_data?: string;
   url?: string;
+  switch_inline_query?: string;
+  switch_inline_query_current_chat?: string;
   icon_custom_emoji_id?: string;
   style?: "primary" | "success" | "danger";
 }
@@ -225,15 +238,48 @@ export interface InlineKeyboardMarkup {
   inline_keyboard: InlineKeyboardButton[][];
 }
 
+export interface InputTextMessageContent {
+  message_text: string;
+  parse_mode?: "HTML" | "MarkdownV2";
+  link_preview_options?: { is_disabled?: boolean };
+}
+
+export interface InlineQueryResultArticle {
+  type: "article";
+  id: string;
+  title: string;
+  description?: string;
+  input_message_content: InputTextMessageContent;
+  reply_markup?: InlineKeyboardMarkup;
+}
+
+export interface InlineQueryResultsButton {
+  text: string;
+  start_parameter?: string;
+}
+
 export interface InputSticker {
   sticker: string;
   format: "static" | "animated" | "video";
   emoji_list: string[];
 }
 
+export type PendingAlbumKind = "emoji_panel" | "sticker_panel" | "quick_album";
+
+export interface PendingAlbum {
+  userId: number;
+  chatId: number;
+  kind: PendingAlbumKind;
+  mediaGroupId: string;
+  panelMessageId: number | null;
+  fileIds: string[];
+  firstInfo: ImageInfo | null;
+  flushAt: number;
+}
+
 // --- Background job records for Durable Object Alarms ---
 
-export type JobKind = "puzzle" | "emoji" | "sticker";
+export type JobKind = "puzzle" | "emoji" | "sticker" | "broadcast";
 export type JobPhase = "prepare" | "upload" | "publish" | "append" | "finalize";
 
 export interface BuildJob {
@@ -275,4 +321,14 @@ export interface BuildJob {
   appendIndex: number;
   retries: number;
   createdAt: number;
+  // Admin broadcast state
+  broadcastFromChatId?: number;
+  broadcastMessageId?: number;
+  broadcastButtonText?: string | null;
+  broadcastButtonUrl?: string | null;
+  broadcastCursorUserId?: number;
+  broadcastTotal?: number;
+  broadcastSent?: number;
+  broadcastBlocked?: number;
+  broadcastFailed?: number;
 }

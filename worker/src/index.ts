@@ -130,10 +130,11 @@ export class EmojiBotContainer extends DurableObject<Env> {
         this.storageRepo,
         nav,
         brand,
-        async () => {
+        async (delayMs = 25) => {
+          const target = Date.now() + Math.max(10, delayMs);
           const existing = await this.ctx.storage.getAlarm();
-          if (existing === null) {
-            await this.ctx.storage.setAlarm(Date.now() + 25);
+          if (existing === null || target < existing) {
+            await this.ctx.storage.setAlarm(target);
           }
         },
         adminIds,
@@ -145,6 +146,17 @@ export class EmojiBotContainer extends DurableObject<Env> {
       storage: this.storageRepo,
       tg: this.tgClient,
       engine: this.botEngine!,
+    };
+  }
+
+  private buildWebhookSig(origin: string): { fullUrl: string; secret?: string; sig: string } {
+    const webhookPath = normalizeWebhookPath(this.env.WEBHOOK_PATH);
+    const fullUrl = `${origin.replace(/\/+$/, "")}${webhookPath}`;
+    const secret = (this.env.WEBHOOK_SECRET || "").trim() || undefined;
+    return {
+      fullUrl,
+      secret,
+      sig: `${fullUrl}|${secret ? "1" : "0"}|v3`,
     };
   }
 
@@ -164,10 +176,7 @@ export class EmojiBotContainer extends DurableObject<Env> {
     }
 
     const { storage, tg } = this.ensureRuntime();
-    const webhookPath = normalizeWebhookPath(this.env.WEBHOOK_PATH);
-    const fullUrl = `${origin.replace(/\/+$/, "")}${webhookPath}`;
-    const secret = (this.env.WEBHOOK_SECRET || "").trim() || undefined;
-    const setupSignature = `${fullUrl}|${secret ? "1" : "0"}|v2`;
+    const { fullUrl, secret, sig: setupSignature } = this.buildWebhookSig(origin);
 
     const me = await tg.getMe();
     const lastSig = storage.getMeta("webhook_sig");
@@ -175,7 +184,7 @@ export class EmojiBotContainer extends DurableObject<Env> {
     let registeredNow = false;
     if (force || lastSig !== setupSignature) {
       await tg.setMyCommands(BOT_COMMANDS);
-      await tg.setWebhook(fullUrl, secret, ["message", "callback_query"]);
+      await tg.setWebhook(fullUrl, secret, ["message", "callback_query", "inline_query"]);
       storage.setMeta("webhook_sig", setupSignature);
       registeredNow = true;
     }
@@ -184,19 +193,21 @@ export class EmojiBotContainer extends DurableObject<Env> {
     // Double-check Telegram actually points to our URL (in case webhook was cleared externally)
     if (!registeredNow && whInfo.url !== fullUrl) {
       await tg.setMyCommands(BOT_COMMANDS);
-      await tg.setWebhook(fullUrl, secret, ["message", "callback_query"]);
+      await tg.setWebhook(fullUrl, secret, ["message", "callback_query", "inline_query"]);
       storage.setMeta("webhook_sig", setupSignature);
       registeredNow = true;
     }
 
-    const requiredChannels = parseRequiredChannels(this.env.REQUIRED_CHANNELS);
+    const fallbackChannels = parseRequiredChannels(this.env.REQUIRED_CHANNELS);
+    const dynChannels = storage.getDynamicRequiredChannels(fallbackChannels);
     return {
       ok: true,
       status: "ok",
       mode: "cloudflare-workers-free",
       brand,
       bot: me.username ? `@${me.username}` : String(me.id),
-      required_channels: requiredChannels.map((c) => c.chatId),
+      required_channels_enabled: dynChannels.enabled,
+      required_channels: dynChannels.channels.map((c) => c.chatId),
       webhook_url: fullUrl,
       webhook_registered: true,
       registered_now: registeredNow,
@@ -261,7 +272,17 @@ export class EmojiBotContainer extends DurableObject<Env> {
         return new Response("Invalid JSON", { status: 400 });
       }
 
-      const { engine } = this.ensureRuntime();
+      const { storage, engine } = this.ensureRuntime();
+      // Auto-upgrade webhook allowed_updates & bot commands once after deploy (no manual /setup needed)
+      const { sig: expectedSig } = this.buildWebhookSig(url.origin);
+      if (storage.getMeta("webhook_sig") !== expectedSig) {
+        try {
+          await this.ensureWebhookSetup(url.origin, false);
+        } catch (err) {
+          console.error("Lazy webhook auto-upgrade failed (non-fatal):", err);
+        }
+      }
+
       await engine.handleUpdate(update);
       return Response.json({ ok: true });
     }
@@ -270,10 +291,18 @@ export class EmojiBotContainer extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
-    const { storage, tg } = this.ensureRuntime();
-    const hasMore = await processNextJobStep(tg, storage);
-    if (hasMore) {
-      await this.ctx.storage.setAlarm(Date.now() + 25);
+    const { storage, tg, engine } = this.ensureRuntime();
+    const nextAlbumAt = await engine.flushDueAlbums();
+    const nextJobDelay = await processNextJobStep(tg, storage);
+    const candidates: number[] = [];
+    if (nextAlbumAt !== null) {
+      candidates.push(Math.max(Date.now() + 25, nextAlbumAt));
+    }
+    if (nextJobDelay !== null) {
+      candidates.push(Date.now() + nextJobDelay);
+    }
+    if (candidates.length > 0) {
+      await this.ctx.storage.setAlarm(Math.min(...candidates));
     }
   }
 }

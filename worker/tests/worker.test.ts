@@ -35,11 +35,16 @@ import {
   smearTransparentEdges,
   trimTransparentBorders,
 } from "../src/image_engine.ts";
-import { generatePackShortName } from "../src/jobs.ts";
+import { generatePackShortName, processNextJobStep } from "../src/jobs.ts";
 import {
+  adminHomeKb,
+  bannerStudioKb,
   emojiStudioKb,
   mainMenuKb,
+  packDetailKb,
+  packEditorKb,
   puzzleConfigKb,
+  quickAlbumKb,
   settingsKb,
   stripKeyboardExtras,
   subscriptionGateKb,
@@ -48,6 +53,12 @@ import type { BannerNav } from "../src/media_nav.ts";
 import { decodePng, encodePng, isPng } from "../src/png.ts";
 import type { BotStorage } from "../src/storage.ts";
 import { TelegramApiError, type TelegramClient } from "../src/telegram.ts";
+import {
+  BANNER_STYLE_ORDER,
+  recommendBannerGrid,
+  renderTextBannerCanvas,
+  renderTextBannerPreview,
+} from "../src/text_banner.ts";
 import {
   buildPuzzleHtml,
   emojiStudioCaption,
@@ -60,10 +71,20 @@ import {
 import {
   nextSeamMode,
   normalizeSeamMode,
+  type BuildJob,
   type ChannelCheckStatus,
+  type ImageInfo,
   type InlineKeyboardMarkup,
+  type InlineQueryResultArticle,
+  type InlineQueryResultsButton,
+  type PackRecord,
+  type PackType,
+  type PendingAlbum,
+  type PendingAlbumKind,
+  type RequiredChannel,
   type RgbaImage,
   type TgChatMember,
+  type TgSticker,
   type UserProfile,
 } from "../src/types.ts";
 
@@ -762,7 +783,15 @@ test("BotEngine gates messages and callbacks until user subscribes to both requi
     deleteMeta: (k: string) => {
       meta.delete(k);
     },
+    getDynamicRequiredChannels: (fallback: readonly RequiredChannel[]) => ({
+      enabled: meta.get("req_channels_enabled") !== "0",
+      channels: meta.has("req_channels_json")
+        ? (JSON.parse(meta.get("req_channels_json")!) as RequiredChannel[])
+        : [...fallback],
+      isCustom: meta.has("req_channels_json"),
+    }),
     clearFsm: () => {},
+    clearPendingAlbum: () => {},
     getFsm: () => ({ state: null, data: {} }),
     ensureUser: (userId: number, username: string | null, firstName: string) => {
       const profile: UserProfile = {
@@ -774,7 +803,7 @@ test("BotEngine gates messages and callbacks until user subscribes to both requi
         animations_enabled: false,
         sharpen_enabled: true,
         default_puzzle_fit: "fit",
-        default_puzzle_seam: "seamless",
+        default_puzzle_seam: "ios_fix",
         default_emoji_fit: "fit",
         sticker_outline: 0,
         sticker_rounded: false,
@@ -790,11 +819,14 @@ test("BotEngine gates messages and callbacks until user subscribes to both requi
     getUser: (userId: number) => users.get(userId) ?? mockStorage.ensureUser(userId, null, ""),
     getGlobalStats: () => ({
       usersTotal: users.size,
+      usersLast24h: users.size,
+      usersLast7d: users.size,
       packsTotal: 0,
       puzzlesTotal: 0,
       emojisTotal: 0,
       stickersTotal: 0,
       activeJobs: 0,
+      hasActiveBroadcast: false,
     }),
   } as unknown as BotStorage;
 
@@ -969,6 +1001,992 @@ test("BotEngine gates messages and callbacks until user subscribes to both requi
     },
   });
   assert.equal(sentMessages.length, 1);
-  assert.ok(sentMessages[0].text.includes("@kazumaiqq, @cxrnermusic"));
+  assert.ok(sentMessages[0].text.includes("Админ-панель студии"));
+  assert.ok(sentMessages[0].text.includes("Вкл (2 кан.)"));
+});
+
+// --- Full in-memory BotStorage harness for end-to-end feature tests ---
+
+function createInMemoryStorage() {
+  const seen = new Set<number>();
+  const meta = new Map<string, string>();
+  const users = new Map<number, UserProfile>();
+  const fsmMap = new Map<number, { state: string | null; data: Record<string, unknown> }>();
+  const queues = new Map<string, string[]>();
+  const albums = new Map<number, PendingAlbum>();
+  const packs = new Map<number, PackRecord>();
+  const jobs = new Map<string, BuildJob>();
+  const blobs = new Map<string, Uint8Array>();
+  let nextPackId = 1;
+
+  const storage = {
+    seen,
+    meta,
+    users,
+    packs,
+    jobs,
+    blobs,
+    markUpdateSeen: (id: number) => {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    },
+    getMeta: (k: string) => meta.get(k) ?? null,
+    setMeta: (k: string, v: string) => meta.set(k, v),
+    deleteMeta: (k: string) => meta.delete(k),
+    ensureUser: (userId: number, username: string | null = null, firstName = ""): UserProfile => {
+      const existing = users.get(userId);
+      if (existing) {
+        existing.username = username;
+        existing.first_name = firstName;
+        return existing;
+      }
+      const profile: UserProfile = {
+        user_id: userId,
+        username,
+        first_name: firstName,
+        joined_at: new Date().toISOString(),
+        effect_key: "fire",
+        animations_enabled: false,
+        sharpen_enabled: true,
+        default_puzzle_fit: "fit",
+        default_puzzle_seam: "ios_fix",
+        default_emoji_fit: "fit",
+        sticker_outline: 0,
+        sticker_rounded: false,
+        sticker_shadow: false,
+        sticker_square: false,
+        puzzles_count: 0,
+        emojis_count: 0,
+        stickers_count: 0,
+      };
+      users.set(userId, profile);
+      return profile;
+    },
+    getUser: (userId: number) => users.get(userId) ?? storage.ensureUser(userId),
+    incrementStats: (
+      userId: number,
+      delta: { puzzles?: number; emojis?: number; stickers?: number },
+    ) => {
+      const u = storage.getUser(userId);
+      u.puzzles_count += delta.puzzles ?? 0;
+      u.emojis_count += delta.emojis ?? 0;
+      u.stickers_count += delta.stickers ?? 0;
+    },
+    listUserIdsAfter: (lastUserId: number, limit: number) =>
+      Array.from(users.keys())
+        .filter((id) => id > lastUserId)
+        .sort((a, b) => a - b)
+        .slice(0, limit),
+    getGlobalStats: () => ({
+      usersTotal: users.size,
+      usersLast24h: users.size,
+      usersLast7d: users.size,
+      packsTotal: packs.size,
+      puzzlesTotal: 0,
+      emojisTotal: 0,
+      stickersTotal: 0,
+      activeJobs: jobs.size,
+      hasActiveBroadcast: Array.from(jobs.values()).some((j) => j.kind === "broadcast"),
+    }),
+    getDynamicRequiredChannels: (fallback: readonly RequiredChannel[]) => ({
+      enabled: meta.get("req_channels_enabled") !== "0",
+      channels: meta.has("req_channels_json")
+        ? (JSON.parse(meta.get("req_channels_json")!) as RequiredChannel[])
+        : [...fallback],
+      isCustom: meta.has("req_channels_json"),
+    }),
+    setDynamicRequiredChannels: (chs: RequiredChannel[]) =>
+      meta.set("req_channels_json", JSON.stringify(chs)),
+    setRequiredChannelsEnabled: (en: boolean) => meta.set("req_channels_enabled", en ? "1" : "0"),
+    resetDynamicRequiredChannels: () => {
+      meta.delete("req_channels_json");
+      meta.set("req_channels_enabled", "1");
+    },
+    getFsm: (uid: number) => fsmMap.get(uid) ?? { state: null, data: {} },
+    setFsmState: (uid: number, state: string | null, data?: Record<string, unknown>) => {
+      const prev = fsmMap.get(uid)?.data ?? {};
+      fsmMap.set(uid, { state, data: data !== undefined ? data : prev });
+    },
+    updateFsmData: (uid: number, patch: Record<string, unknown>) => {
+      const cur = fsmMap.get(uid) ?? { state: null, data: {} };
+      const merged = { ...cur.data, ...patch };
+      fsmMap.set(uid, { state: cur.state, data: merged });
+      return merged;
+    },
+    clearFsm: (uid: number) => fsmMap.delete(uid),
+    appendQueue: (prefix: string, uid: number, fileId: string) => {
+      const key = `${prefix}:${uid}`;
+      const list = queues.get(key) ?? [];
+      list.push(fileId);
+      queues.set(key, list);
+      return list.length;
+    },
+    readQueue: (prefix: string, uid: number) => [...(queues.get(`${prefix}:${uid}`) ?? [])],
+    countQueue: (prefix: string, uid: number) => (queues.get(`${prefix}:${uid}`) ?? []).length,
+    clearQueue: (prefix: string, uid: number) => queues.delete(`${prefix}:${uid}`),
+    upsertPendingAlbum: (params: {
+      userId: number;
+      chatId: number;
+      kind: PendingAlbumKind;
+      mediaGroupId: string;
+      panelMessageId?: number | null;
+      fileId: string;
+      firstInfo?: ImageInfo | null;
+      flushAt: number;
+      maxItems?: number;
+    }): PendingAlbum => {
+      const prev = albums.get(params.userId);
+      let fileIds = [params.fileId];
+      let firstInfo = params.firstInfo ?? null;
+      let panelMessageId = params.panelMessageId ?? null;
+      if (prev && prev.mediaGroupId === params.mediaGroupId && prev.kind === params.kind) {
+        fileIds = [...prev.fileIds];
+        if (!fileIds.includes(params.fileId) && (!params.maxItems || fileIds.length < params.maxItems)) {
+          fileIds.push(params.fileId);
+        }
+        if (prev.firstInfo) firstInfo = prev.firstInfo;
+        if (panelMessageId === null) panelMessageId = prev.panelMessageId;
+      }
+      const next: PendingAlbum = {
+        userId: params.userId,
+        chatId: params.chatId,
+        kind: params.kind,
+        mediaGroupId: params.mediaGroupId,
+        panelMessageId,
+        fileIds,
+        firstInfo,
+        flushAt: params.flushAt,
+      };
+      albums.set(params.userId, next);
+      return next;
+    },
+    popDuePendingAlbums: (nowMs: number) => {
+      const due: PendingAlbum[] = [];
+      for (const [uid, album] of albums.entries()) {
+        if (album.flushAt <= nowMs) {
+          due.push(album);
+          albums.delete(uid);
+        }
+      }
+      return due;
+    },
+    getNextPendingAlbumFlushAt: () => {
+      let min: number | null = null;
+      for (const a of albums.values()) {
+        if (min === null || a.flushAt < min) min = a.flushAt;
+      }
+      return min;
+    },
+    clearPendingAlbum: (uid: number) => albums.delete(uid),
+    createPackRecord: (params: {
+      userId: number;
+      packType: PackType;
+      shortName: string;
+      title: string;
+      itemsCount: number;
+      gridCols?: number;
+      gridRows?: number;
+      emojiIds?: string[];
+      needsRepainting?: boolean;
+    }): PackRecord => {
+      const rec: PackRecord = {
+        id: nextPackId++,
+        user_id: params.userId,
+        pack_type: params.packType,
+        short_name: params.shortName,
+        title: params.title,
+        items_count: params.itemsCount,
+        grid_cols: params.gridCols ?? 0,
+        grid_rows: params.gridRows ?? 0,
+        emoji_ids: params.emojiIds ?? [],
+        needs_repainting: Boolean(params.needsRepainting),
+        created_at: new Date().toISOString(),
+      };
+      packs.set(rec.id, rec);
+      return rec;
+    },
+    getPack: (packId: number, userId?: number) => {
+      const p = packs.get(packId) ?? null;
+      if (!p) return null;
+      if (userId !== undefined && p.user_id !== userId) return null;
+      return p;
+    },
+    listPacks: (userId: number, opts: { packType?: PackType | null; limit?: number; offset?: number } = {}) =>
+      Array.from(packs.values())
+        .filter((p) => p.user_id === userId && (!opts.packType || p.pack_type === opts.packType))
+        .sort((a, b) => b.id - a.id)
+        .slice(opts.offset ?? 0, (opts.offset ?? 0) + (opts.limit ?? 50)),
+    countPacks: (userId: number, packType?: PackType | null) =>
+      Array.from(packs.values()).filter(
+        (p) => p.user_id === userId && (!packType || p.pack_type === packType),
+      ).length,
+    updatePackItems: (packId: number, itemsCount: number, emojiIds?: string[]) => {
+      const p = packs.get(packId);
+      if (!p) return;
+      p.items_count = itemsCount;
+      if (emojiIds !== undefined) p.emoji_ids = emojiIds;
+    },
+    updatePackTitle: (packId: number, _uid: number, title: string) => {
+      const p = packs.get(packId);
+      if (p) p.title = title;
+    },
+    deletePackRecord: (packId: number) => packs.delete(packId),
+    saveJob: (job: BuildJob) => jobs.set(job.id, { ...job }),
+    getNextJob: () => {
+      const all = Array.from(jobs.values()).sort((a, b) => a.createdAt - b.createdAt);
+      return all.find((j) => j.kind !== "broadcast") ?? all[0] ?? null;
+    },
+    hasActiveJobForUser: (uid: number) =>
+      Array.from(jobs.values()).some((j) => j.userId === uid && j.kind !== "broadcast"),
+    getActiveBroadcastJob: () =>
+      Array.from(jobs.values()).find((j) => j.kind === "broadcast") ?? null,
+    cancelBroadcastJobs: () => {
+      let n = 0;
+      for (const [id, j] of jobs.entries()) {
+        if (j.kind === "broadcast") {
+          jobs.delete(id);
+          n++;
+        }
+      }
+      return n;
+    },
+    deleteJob: (jobId: string) => {
+      jobs.delete(jobId);
+      blobs.delete(jobId);
+    },
+    saveJobBlob: (jobId: string, bytes: Uint8Array) => blobs.set(jobId, bytes),
+    getJobBlob: (jobId: string) => blobs.get(jobId) ?? null,
+  };
+
+  return storage;
+}
+
+test("Text Emoji Banners render crisp Cyrillic/Latin across all 6 styles & slice into 100x100 Lossless WebP", async () => {
+  assert.deepEqual(recommendBannerGrid("ПРАЙС"), [3, 1]);
+  assert.deepEqual(recommendBannerGrid("ПОДПИСАТЬСЯ"), [5, 1]);
+  assert.deepEqual(recommendBannerGrid("VIP КАНАЛ\n@KAZUMAIQ"), [5, 2]);
+
+  for (const style of BANNER_STYLE_ORDER) {
+    const canvas = renderTextBannerCanvas("ПРАЙС\nVIP", 4, 2, { style, seamMode: "ios_fix" });
+    assert.equal(canvas.width, 400);
+    assert.equal(canvas.height, iosRowStepPx(4, 2) + CUSTOM_EMOJI_SIZE);
+    let opaqueCount = 0;
+    for (let i = 3; i < canvas.data.length; i += 4) {
+      if (canvas.data[i] > 200) opaqueCount++;
+    }
+    assert.ok(opaqueCount > 1000, `Style ${style} should paint visible pixels`);
+    if (style === "transparent") {
+      // Corner pixels must stay transparent
+      assert.equal(canvas.data[3], 0);
+    }
+  }
+
+  const preview = await renderTextBannerPreview("ОТЗЫВЫ ★", 4, 1, { style: "gold_vip" });
+  assert.ok(isPng(preview));
+  const canvas = renderTextBannerCanvas("ОТЗЫВЫ", 4, 1, { style: "neon_purple" });
+  const tile = await slicePuzzleTile(canvas, 4, 1, 0, "ios_fix");
+  assert.equal(tile.width, CUSTOM_EMOJI_SIZE);
+  assert.equal(tile.height, CUSTOM_EMOJI_SIZE);
+  assert.equal(tile.mimeExt, "webp");
+
+  // Keyboards render cleanly and strip extras without losing callback_data
+  const kb = bannerStudioKb({ style: "neon_purple", cols: 4, rows: 2, seamMode: "ios_fix" });
+  const stripped = stripKeyboardExtras(kb);
+  assert.equal(stripped.inline_keyboard[0][0].callback_data, "bnr:build");
+});
+
+test("Inline Mode serves personal puzzles & emoji packs, respects search filter and subscription gate", async () => {
+  const storage = createInMemoryStorage();
+  storage.ensureUser(100, "alice", "Alice");
+  storage.createPackRecord({
+    userId: 100,
+    packType: "puzzle",
+    shortName: "pzl_1_by_bot",
+    title: "Баннер: ПРАЙС",
+    itemsCount: 4,
+    gridCols: 4,
+    gridRows: 1,
+    emojiIds: ["111", "222", "333", "444"],
+  });
+  storage.createPackRecord({
+    userId: 100,
+    packType: "emoji",
+    shortName: "emj_1_by_bot",
+    title: "Логотипы",
+    itemsCount: 2,
+    emojiIds: ["555", "666"],
+  });
+
+  let isSub = false;
+  const inlineAnswers: Array<{
+    inlineQueryId: string;
+    results: InlineQueryResultArticle[];
+    button?: InlineQueryResultsButton;
+  }> = [];
+
+  const mockTg = {
+    getChatMember: async () => ({ status: isSub ? "member" : "left" }),
+    answerInlineQuery: async (params: {
+      inlineQueryId: string;
+      results: InlineQueryResultArticle[];
+      button?: InlineQueryResultsButton;
+    }) => {
+      inlineAnswers.push(params);
+      return true;
+    },
+  } as unknown as TelegramClient;
+
+  const engine = new BotEngine(
+    mockTg,
+    storage as unknown as BotStorage,
+    {} as BannerNav,
+    "EmojiStudio",
+    async () => {},
+    new Set(),
+  );
+
+  // 1. Unsubscribed user -> empty results + subscribe deep-link button
+  await engine.handleUpdate({
+    update_id: 1,
+    inline_query: { id: "iq1", from: { id: 100, first_name: "Alice" }, query: "", offset: "" },
+  });
+  assert.equal(inlineAnswers.length, 1);
+  assert.equal(inlineAnswers[0].results.length, 0);
+  assert.equal(inlineAnswers[0].button?.start_parameter, "inline_sub");
+
+  // 2. Subscribed user with empty query -> both puzzle banner & emoji pack returned
+  isSub = true;
+  await engine.handleUpdate({
+    update_id: 2,
+    inline_query: { id: "iq2", from: { id: 100, first_name: "Alice" }, query: "", offset: "" },
+  });
+  assert.equal(inlineAnswers[1].results.length, 2);
+  const bannerRes = inlineAnswers[1].results.find((r) => r.id.startsWith("pzl_"))!;
+  assert.ok(bannerRes.input_message_content.message_text.includes('<tg-emoji emoji-id="111">'));
+
+  // 3. Query filter matches only "прайс"
+  await engine.handleUpdate({
+    update_id: 3,
+    inline_query: { id: "iq3", from: { id: 100, first_name: "Alice" }, query: "прайс", offset: "" },
+  });
+  assert.equal(inlineAnswers[2].results.length, 1);
+  assert.ok(inlineAnswers[2].results[0].title.includes("ПРАЙС"));
+});
+
+test("Clean Album Receiver debounces media_group_id in Emoji Studio, Quick Upload, and Puzzle mode", async () => {
+  const storage = createInMemoryStorage();
+  storage.ensureUser(55, "bob", "Bob");
+  const alarmDelays: number[] = [];
+  const editedCaptions: Array<{ messageId: number; caption: string }> = [];
+  const sentMessages: Array<{ text: string; markup?: InlineKeyboardMarkup }> = [];
+
+  const mockTg = {
+    getChatMember: async () => ({ status: "member" }),
+    editMessageCaption: async (p: { messageId: number; caption: string }) => {
+      editedCaptions.push({ messageId: p.messageId, caption: p.caption });
+      return true;
+    },
+    sendMessage: async (p: { text: string; replyMarkup?: InlineKeyboardMarkup }) => {
+      sentMessages.push({ text: p.text, markup: p.replyMarkup });
+      return { message_id: 200 + sentMessages.length, chat: { id: 55, type: "private" }, date: 1 };
+    },
+    answerCallbackQuery: async () => true,
+  } as unknown as TelegramClient;
+
+  const mockNav = {
+    sendScreen: async () => ({ message_id: 77, chat: { id: 55, type: "private" }, date: 1 }),
+    editOrSendScreen: async () => ({ message_id: 77, chat: { id: 55, type: "private" }, date: 1 }),
+  } as unknown as BannerNav;
+
+  const engine = new BotEngine(
+    mockTg,
+    storage as unknown as BotStorage,
+    mockNav,
+    "EmojiStudio",
+    async (delayMs = 25) => {
+      alarmDelays.push(delayMs);
+    },
+    new Set(),
+    [],
+  );
+
+  // 1. User drops a 3-photo album while in emoji:collecting -> 0 immediate panel edits!
+  storage.setFsmState(55, "emoji:collecting", {
+    target_pack_id: null,
+    panel_message_id: 77,
+    fit_mode: "fit",
+    sharpen: true,
+    needs_repainting: false,
+    fallback_emoji: "✨",
+  });
+  for (let i = 1; i <= 3; i++) {
+    await engine.handleUpdate({
+      update_id: 10 + i,
+      message: {
+        message_id: 10 + i,
+        from: { id: 55, first_name: "Bob" },
+        chat: { id: 55, type: "private" },
+        date: 10,
+        media_group_id: "alb_emj",
+        photo: [{ file_id: `f_emj_${i}`, file_unique_id: `u_${i}`, width: 300, height: 300 }],
+      },
+    });
+  }
+  assert.equal(storage.countQueue("emj", 55), 3);
+  assert.equal(editedCaptions.length, 0, "Should not spam editMessageCaption per photo");
+  assert.ok(alarmDelays.every((d) => d >= 800));
+
+  // Alarm flushes album -> panel edits ONCE with count 3!
+  await engine.flushDueAlbums(Date.now() + 2000);
+  assert.equal(editedCaptions.length, 1);
+  assert.ok(editedCaptions[0].caption.includes("<b>3</b> шт."));
+
+  // 2. User drops a 3-photo album from idle -> 0 immediate messages, then ONE quickAlbumKb(3)!
+  storage.clearFsm(55);
+  for (let i = 1; i <= 3; i++) {
+    await engine.handleUpdate({
+      update_id: 20 + i,
+      message: {
+        message_id: 20 + i,
+        from: { id: 55, first_name: "Bob" },
+        chat: { id: 55, type: "private" },
+        date: 20,
+        media_group_id: "alb_quick",
+        photo: [{ file_id: `f_q_${i}`, file_unique_id: `uq_${i}`, width: 400, height: 400 }],
+      },
+    });
+  }
+  assert.equal(sentMessages.length, 0);
+  await engine.flushDueAlbums(Date.now() + 2000);
+  assert.equal(sentMessages.length, 1);
+  assert.ok(sentMessages[0].text.includes("из 3 картинок"));
+  assert.equal(sentMessages[0].markup?.inline_keyboard[0][0].callback_data, "quick:album_emoji");
+
+  // Clicking "Эмодзи-пак (3)" loads all 3 photos straight into Emoji Studio queue
+  await engine.handleUpdate({
+    update_id: 29,
+    callback_query: {
+      id: "cb_alb",
+      from: { id: 55, first_name: "Bob" },
+      data: "quick:album_emoji",
+      message: { message_id: 201, chat: { id: 55, type: "private" }, date: 21 },
+    },
+  });
+  assert.equal(storage.countQueue("emj", 55), 3);
+  assert.deepEqual(storage.readQueue("emj", 55), ["f_q_1", "f_q_2", "f_q_3"]);
+  assert.equal(quickAlbumKb(3).inline_keyboard[0][1].callback_data, "quick:album_sticker");
+});
+
+test("Pack Editor supports reorder, delete item, change tag, and custom 100x100 cover thumbnail", async () => {
+  const storage = createInMemoryStorage();
+  storage.ensureUser(77, "carol", "Carol");
+  const pack = storage.createPackRecord({
+    userId: 77,
+    packType: "emoji",
+    shortName: "emj_carol_by_bot",
+    title: "Мои иконки",
+    itemsCount: 2,
+    emojiIds: ["e1", "e2"],
+  });
+
+  const liveStickers: TgSticker[] = [
+    { file_id: "sf_1", file_unique_id: "su_1", width: 100, height: 100, emoji: "⭐", custom_emoji_id: "e1" },
+    { file_id: "sf_2", file_unique_id: "su_2", width: 100, height: 100, emoji: "🔥", custom_emoji_id: "e2" },
+  ];
+  const apiCalls: string[] = [];
+  let uploadedThumbBytes: Uint8Array | null = null;
+
+  // Create tiny 32x32 PNG for cover thumbnail test
+  const rgba = new Uint8ClampedArray(32 * 32 * 4).fill(200);
+  const samplePng = encodePng({ width: 32, height: 32, data: rgba });
+
+  const mockTg = {
+    getStickerSet: async () => ({ name: pack.short_name, title: pack.title, stickers: [...liveStickers] }),
+    setStickerPositionInSet: async (fileId: string, pos: number) => {
+      apiCalls.push(`move:${fileId}:${pos}`);
+      const idx = liveStickers.findIndex((s) => s.file_id === fileId);
+      const [moved] = liveStickers.splice(idx, 1);
+      liveStickers.splice(pos, 0, moved);
+      return true;
+    },
+    deleteStickerFromSet: async (fileId: string) => {
+      apiCalls.push(`del:${fileId}`);
+      const idx = liveStickers.findIndex((s) => s.file_id === fileId);
+      if (idx >= 0) liveStickers.splice(idx, 1);
+      return true;
+    },
+    setStickerEmojiList: async (fileId: string, emojis: string[]) => {
+      apiCalls.push(`tag:${fileId}:${emojis.join(",")}`);
+      const item = liveStickers.find((s) => s.file_id === fileId);
+      if (item) item.emoji = emojis[0];
+      return true;
+    },
+    setStickerSetThumbnail: async (p: { thumbnail?: { bytes: Uint8Array } }) => {
+      apiCalls.push("thumb");
+      uploadedThumbBytes = p.thumbnail?.bytes ?? null;
+      return true;
+    },
+    downloadFile: async () => samplePng,
+    sendMessage: async () => ({ message_id: 300, chat: { id: 77, type: "private" }, date: 1 }),
+    deleteMessage: async () => {},
+    answerCallbackQuery: async () => true,
+  } as unknown as TelegramClient;
+
+  const edited: Array<{ caption: string; markup: InlineKeyboardMarkup }> = [];
+  const mockNav = {
+    editOrSendScreen: async (
+      _m: unknown,
+      _b: string,
+      caption: string,
+      markup: InlineKeyboardMarkup,
+    ) => {
+      edited.push({ caption, markup });
+      return { message_id: 50, chat: { id: 77, type: "private" }, date: 1 };
+    },
+  } as unknown as BannerNav;
+
+  const engine = new BotEngine(
+    mockTg,
+    storage as unknown as BotStorage,
+    mockNav,
+    "EmojiStudio",
+    async () => {},
+    new Set(),
+    [],
+  );
+
+  // 1. Open Pack Editor
+  await engine.handleUpdate({
+    update_id: 1,
+    callback_query: {
+      id: "c1",
+      from: { id: 77, first_name: "Carol" },
+      data: `pack:edit:${pack.id}:0`,
+      message: { message_id: 50, chat: { id: 77, type: "private" }, date: 1 },
+    },
+  });
+  assert.ok(edited[0].caption.includes("Редактор пака"));
+  assert.equal(edited[0].markup.inline_keyboard[0][0].callback_data, `pack:item:${pack.id}:0:0`);
+
+  // 2. Move item #2 (index 1) to #1 (index 0)
+  await engine.handleUpdate({
+    update_id: 2,
+    callback_query: {
+      id: "c2",
+      from: { id: 77, first_name: "Carol" },
+      data: `pack:itemmove:${pack.id}:1:0:0`,
+      message: { message_id: 50, chat: { id: 77, type: "private" }, date: 2 },
+    },
+  });
+  assert.ok(apiCalls.includes("move:sf_2:0"));
+  assert.deepEqual(storage.getPack(pack.id)?.emoji_ids, ["e2", "e1"]);
+
+  // 3. Change tag on item #1
+  await engine.handleUpdate({
+    update_id: 3,
+    callback_query: {
+      id: "c3",
+      from: { id: 77, first_name: "Carol" },
+      data: `pack:itemtag:${pack.id}:0:0`,
+      message: { message_id: 50, chat: { id: 77, type: "private" }, date: 3 },
+    },
+  });
+  await engine.handleUpdate({
+    update_id: 4,
+    message: {
+      message_id: 51,
+      from: { id: 77, first_name: "Carol" },
+      chat: { id: 77, type: "private" },
+      date: 4,
+      text: "💎",
+    },
+  });
+  assert.ok(apiCalls.includes("tag:sf_2:💎"));
+
+  // 4. Delete item #2 -> succeeds, DB updated to 1 item
+  await engine.handleUpdate({
+    update_id: 5,
+    callback_query: {
+      id: "c4",
+      from: { id: 77, first_name: "Carol" },
+      data: `pack:itemdel:${pack.id}:1:0`,
+      message: { message_id: 50, chat: { id: 77, type: "private" }, date: 5 },
+    },
+  });
+  assert.ok(apiCalls.includes("del:sf_1"));
+  assert.equal(storage.getPack(pack.id)?.items_count, 1);
+
+  // 5. Try deleting the LAST remaining item -> blocked safely!
+  await engine.handleUpdate({
+    update_id: 6,
+    callback_query: {
+      id: "c5",
+      from: { id: 77, first_name: "Carol" },
+      data: `pack:itemdel:${pack.id}:0:0`,
+      message: { message_id: 50, chat: { id: 77, type: "private" }, date: 6 },
+    },
+  });
+  assert.equal(liveStickers.length, 1);
+
+  // 6. Set custom pack cover thumbnail
+  await engine.handleUpdate({
+    update_id: 7,
+    callback_query: {
+      id: "c6",
+      from: { id: 77, first_name: "Carol" },
+      data: `pack:thumb:${pack.id}`,
+      message: { message_id: 50, chat: { id: 77, type: "private" }, date: 7 },
+    },
+  });
+  await engine.handleUpdate({
+    update_id: 8,
+    message: {
+      message_id: 52,
+      from: { id: 77, first_name: "Carol" },
+      chat: { id: 77, type: "private" },
+      date: 8,
+      photo: [{ file_id: "thumb_src", file_unique_id: "tu1", width: 32, height: 32 }],
+    },
+  });
+  assert.ok(apiCalls.includes("thumb"));
+  assert.ok(uploadedThumbBytes && uploadedThumbBytes.length > 0);
+  assert.ok(packDetailKb(pack).inline_keyboard.flat().some((b) => b.callback_data?.startsWith("pack:edit:")));
+  assert.ok(packEditorKb({ pack, items: [{ index: 0, emoji: "💎" }], page: 0, totalPages: 1 }));
+});
+
+test("Admin Tools manage dynamic sponsors (ОП) and execute batched alarm broadcasts", async () => {
+  const storage = createInMemoryStorage();
+  const ADMIN_ID = 881379104;
+  // Seed 20 users (IDs 1..20)
+  for (let i = 1; i <= 20; i++) {
+    storage.ensureUser(i, `user${i}`, `User ${i}`);
+  }
+
+  const copiedTo: Array<{ chatId: number; url?: string }> = [];
+  const editedTexts: string[] = [];
+  const cbAlerts: string[] = [];
+
+  const mockTg = {
+    getMe: async () => ({ id: 999, is_bot: true, first_name: "Bot", username: "test_emoji_bot" }),
+    getChat: async (chatId: string) => ({ id: -100123, title: `Title ${chatId}`, type: "channel" }),
+    getChatMember: async (chatId: string, userId: number) => {
+      if (userId === 999) return { status: "administrator" };
+      if (chatId === "@kazumaiqq" || chatId === "@cxrnermusic") return { status: "member" };
+      return { status: "left" };
+    },
+    copyMessage: async (p: { chatId: number; replyMarkup?: InlineKeyboardMarkup }) => {
+      // Simulate 3 blocked users (5, 10, 15)
+      if (p.chatId % 5 === 0) {
+        throw new TelegramApiError("copyMessage", 403, "Forbidden: bot was blocked by the user");
+      }
+      const btnUrl = p.replyMarkup?.inline_keyboard[0]?.[0]?.url;
+      copiedTo.push({ chatId: p.chatId, url: btnUrl });
+      return { message_id: 900 + p.chatId };
+    },
+    sendMessage: async (p: { chatId: number; text: string }) => {
+      editedTexts.push(p.text);
+      return { message_id: 400, chat: { id: p.chatId, type: "private" }, date: 1 };
+    },
+    editMessageText: async (p: { text: string }) => {
+      editedTexts.push(p.text);
+      return true;
+    },
+    answerCallbackQuery: async (_id: string, text?: string) => {
+      if (text) cbAlerts.push(text);
+      return true;
+    },
+  } as unknown as TelegramClient;
+
+  const sentScreens: string[] = [];
+  const mockNav = {
+    sendScreen: async (_c: number, _b: string, caption: string) => {
+      sentScreens.push(caption);
+      return { message_id: 1, chat: { id: 1, type: "private" }, date: 1 };
+    },
+    editOrSendScreen: async (_m: unknown, _b: string, caption: string) => {
+      sentScreens.push(caption);
+      return { message_id: 1, chat: { id: 1, type: "private" }, date: 1 };
+    },
+  } as unknown as BannerNav;
+
+  const engine = new BotEngine(
+    mockTg,
+    storage as unknown as BotStorage,
+    mockNav,
+    "EmojiStudio",
+    async () => {},
+    new Set([ADMIN_ID]),
+  );
+
+  // 1. Non-admin is rejected from adm:home
+  await engine.handleUpdate({
+    update_id: 1,
+    callback_query: {
+      id: "na1",
+      from: { id: 1, first_name: "User 1" },
+      data: "adm:home",
+      message: { message_id: 1, chat: { id: 1, type: "private" }, date: 1 },
+    },
+  });
+  assert.ok(cbAlerts.some((t) => t.includes("администратора")));
+
+  // 2. Admin adds a new sponsor channel @vip_sponsor -> immediately gates user #1!
+  await engine.handleUpdate({
+    update_id: 2,
+    callback_query: {
+      id: "a1",
+      from: { id: ADMIN_ID, first_name: "kazumaiq" },
+      data: "adm:sp:add",
+      message: { message_id: 400, chat: { id: ADMIN_ID, type: "private" }, date: 2 },
+    },
+  });
+  await engine.handleUpdate({
+    update_id: 3,
+    message: {
+      message_id: 401,
+      from: { id: ADMIN_ID, first_name: "kazumaiq" },
+      chat: { id: ADMIN_ID, type: "private" },
+      date: 3,
+      text: "@vip_sponsor | VIP Спонсор",
+    },
+  });
+  const dyn = storage.getDynamicRequiredChannels(DEFAULT_REQUIRED_CHANNELS);
+  assert.equal(dyn.channels.length, 3);
+  assert.equal(dyn.channels[2].chatId, "@vip_sponsor");
+
+  // User #1 tries /start -> blocked by the new dynamic sponsor channel!
+  await engine.handleUpdate({
+    update_id: 4,
+    message: {
+      message_id: 10,
+      from: { id: 1, first_name: "User 1" },
+      chat: { id: 1, type: "private" },
+      date: 4,
+      text: "/start",
+    },
+  });
+  assert.ok(sentScreens[0].includes("VIP Спонсор"));
+
+  // 3. Admin toggles ОП off -> User #1 passes immediately!
+  await engine.handleUpdate({
+    update_id: 5,
+    callback_query: {
+      id: "a2",
+      from: { id: ADMIN_ID, first_name: "kazumaiq" },
+      data: "adm:sp:toggle",
+      message: { message_id: 400, chat: { id: ADMIN_ID, type: "private" }, date: 5 },
+    },
+  });
+  await engine.handleUpdate({
+    update_id: 6,
+    message: {
+      message_id: 11,
+      from: { id: 1, first_name: "User 1" },
+      chat: { id: 1, type: "private" },
+      date: 6,
+      text: "/start",
+    },
+  });
+  assert.ok(sentScreens[1].includes("студия премиум-эмодзи"));
+
+  // 4. Broadcast wizard: start -> send promo -> add URL button -> confirm & launch -> run 2 alarm batches
+  await engine.handleUpdate({
+    update_id: 7,
+    callback_query: {
+      id: "a3",
+      from: { id: ADMIN_ID, first_name: "kazumaiq" },
+      data: "adm:bcast:start",
+      message: { message_id: 400, chat: { id: ADMIN_ID, type: "private" }, date: 7 },
+    },
+  });
+  await engine.handleUpdate({
+    update_id: 8,
+    message: {
+      message_id: 777,
+      from: { id: ADMIN_ID, first_name: "kazumaiq" },
+      chat: { id: ADMIN_ID, type: "private" },
+      date: 8,
+      text: "Привет! Вышло крупное обновление бота 🔥",
+    },
+  });
+  await engine.handleUpdate({
+    update_id: 9,
+    callback_query: {
+      id: "a4",
+      from: { id: ADMIN_ID, first_name: "kazumaiq" },
+      data: "adm:bcast:btn",
+      message: { message_id: 400, chat: { id: ADMIN_ID, type: "private" }, date: 9 },
+    },
+  });
+  await engine.handleUpdate({
+    update_id: 10,
+    message: {
+      message_id: 778,
+      from: { id: ADMIN_ID, first_name: "kazumaiq" },
+      chat: { id: ADMIN_ID, type: "private" },
+      date: 10,
+      text: "Открыть канал | https://t.me/kazumaiqq",
+    },
+  });
+  await engine.handleUpdate({
+    update_id: 11,
+    callback_query: {
+      id: "a5",
+      from: { id: ADMIN_ID, first_name: "kazumaiq" },
+      data: "adm:bcast:go",
+      message: { message_id: 400, chat: { id: ADMIN_ID, type: "private" }, date: 11 },
+    },
+  });
+
+  // Slice 1: delivers first 15 users (3 blocked -> 12 delivered), returns broadcast delay (850 ms)
+  const delay1 = await processNextJobStep(mockTg, storage as unknown as BotStorage);
+  assert.equal(delay1, 850);
+  assert.equal(copiedTo.length, 12);
+
+  // Slice 2: delivers remaining 5 users (1 blocked: id=20 -> 4 delivered), finishes & returns null!
+  const delay2 = await processNextJobStep(mockTg, storage as unknown as BotStorage);
+  assert.equal(delay2, null);
+  assert.equal(copiedTo.length, 16);
+  assert.ok(copiedTo.every((c) => c.url === "https://t.me/kazumaiqq"));
+  assert.ok(editedTexts.at(-1)?.includes("Рассылка завершена!"));
+  assert.ok(editedTexts.at(-1)?.includes("Доставлено: <b>16</b>"));
+  assert.ok(editedTexts.at(-1)?.includes("Заблокировали / удалены: <b>4</b>"));
+  assert.ok(adminHomeKb({ opEnabled: false, channelsCount: 3, hasActiveBroadcast: false }));
+});
+
+test("End-to-end Text Banner Studio builds custom emoji pack via alarm job and surfaces in Inline Mode", async () => {
+  const storage = createInMemoryStorage();
+  storage.ensureUser(303, "designer", "Designer");
+
+  const sentPhotos: Array<{ caption: string }> = [];
+  const editedPreviews: Array<{ caption: string }> = [];
+  const uploadedTiles: number[] = [];
+  let createdShortName = "";
+  const sentMessages: Array<{ text: string }> = [];
+  const inlineResults: InlineQueryResultArticle[][] = [];
+
+  const mockTg = {
+    getMe: async () => ({ id: 999, is_bot: true, first_name: "Bot", username: "studio_test_bot" }),
+    sendPhoto: async (p: { caption: string }) => {
+      sentPhotos.push({ caption: p.caption });
+      return { message_id: 500, chat: { id: 303, type: "private" }, date: 1 };
+    },
+    sendMessage: async (p: { chatId: number; text: string }) => {
+      sentMessages.push({ text: p.text });
+      return { message_id: 510 + sentMessages.length, chat: { id: p.chatId, type: "private" }, date: 1 };
+    },
+    editMessageText: async () => true,
+    deleteMessage: async () => {},
+    answerCallbackQuery: async () => true,
+    uploadStickerFile: async () => {
+      const idx = uploadedTiles.length + 1;
+      uploadedTiles.push(idx);
+      return { file_id: `tile_fid_${idx}` };
+    },
+    createNewStickerSet: async (p: { name: string }) => {
+      createdShortName = p.name;
+      return true;
+    },
+    getStickerSet: async (name: string) => ({
+      name,
+      title: "Баннер: ПРАЙС",
+      stickers: uploadedTiles.map((idx) => ({
+        file_id: `sf_${idx}`,
+        file_unique_id: `su_${idx}`,
+        width: 100,
+        height: 100,
+        emoji: "🔤",
+        custom_emoji_id: `bnr_eid_${idx}`,
+      })),
+    }),
+    answerInlineQuery: async (p: { results: InlineQueryResultArticle[] }) => {
+      inlineResults.push(p.results);
+      return true;
+    },
+  } as unknown as TelegramClient;
+
+  const mockNav = {
+    sendScreen: async () => ({ message_id: 499, chat: { id: 303, type: "private" }, date: 1 }),
+    editOrSendPhotoPreview: async (_m: unknown, _b: Uint8Array, caption: string) => {
+      editedPreviews.push({ caption });
+      return { message_id: 500, chat: { id: 303, type: "private" }, date: 1 };
+    },
+  } as unknown as BannerNav;
+
+  const engine = new BotEngine(
+    mockTg,
+    storage as unknown as BotStorage,
+    mockNav,
+    "EmojiStudio",
+    async () => {},
+    new Set(),
+    [],
+  );
+
+  // 1. User starts /banner and types "ПРАЙС"
+  await engine.handleUpdate({
+    update_id: 1,
+    message: {
+      message_id: 1,
+      from: { id: 303, first_name: "Designer" },
+      chat: { id: 303, type: "private" },
+      date: 1,
+      text: "/banner",
+    },
+  });
+  await engine.handleUpdate({
+    update_id: 2,
+    message: {
+      message_id: 2,
+      from: { id: 303, first_name: "Designer" },
+      chat: { id: 303, type: "private" },
+      date: 2,
+      text: "ПРАЙС",
+    },
+  });
+  assert.equal(sentPhotos.length, 1);
+  assert.ok(sentPhotos[0].caption.includes("ПРАЙС"));
+  assert.ok(sentPhotos[0].caption.includes("3×1"));
+
+  // 2. Switch style to Gold VIP
+  await engine.handleUpdate({
+    update_id: 3,
+    callback_query: {
+      id: "cb_gold",
+      from: { id: 303, first_name: "Designer" },
+      data: "bnr:style:gold_vip",
+      message: { message_id: 500, chat: { id: 303, type: "private" }, date: 3 },
+    },
+  });
+  assert.equal(editedPreviews.length, 1);
+  assert.ok(editedPreviews[0].caption.includes("Золотой VIP"));
+
+  // 3. Build banner -> alarm job uploads 3 tiles, publishes pack, sends mosaic, saves to DB
+  await engine.handleUpdate({
+    update_id: 4,
+    callback_query: {
+      id: "cb_build",
+      from: { id: 303, first_name: "Designer" },
+      data: "bnr:build",
+      message: { message_id: 500, chat: { id: 303, type: "private" }, date: 4 },
+    },
+  });
+  for (let step = 0; step < 6; step++) {
+    const delay = await processNextJobStep(mockTg, storage as unknown as BotStorage);
+    if (delay === null) break;
+  }
+  assert.equal(uploadedTiles.length, 3);
+  assert.ok(createdShortName.endsWith("_by_studio_test_bot"));
+  assert.ok(sentMessages.some((m) => m.text.includes('<tg-emoji emoji-id="bnr_eid_1">')));
+
+  // 4. Immediately searchable via Inline Mode!
+  await engine.handleUpdate({
+    update_id: 5,
+    inline_query: { id: "iq_bnr", from: { id: 303, first_name: "Designer" }, query: "прайс", offset: "" },
+  });
+  assert.equal(inlineResults.length, 1);
+  assert.equal(inlineResults[0].length, 1);
+  assert.ok(inlineResults[0][0].title.includes("Баннер: ПРАЙС"));
 });
 

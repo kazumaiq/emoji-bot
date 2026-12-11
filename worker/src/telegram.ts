@@ -3,6 +3,8 @@
 import { stripKeyboardExtras } from "./keyboards.ts";
 import type {
   InlineKeyboardMarkup,
+  InlineQueryResultArticle,
+  InlineQueryResultsButton,
   InputSticker,
   TgChatMember,
   TgMessage,
@@ -134,7 +136,7 @@ export class TelegramClient {
   async setWebhook(
     url: string,
     secretToken?: string,
-    allowedUpdates: string[] = ["message", "callback_query"],
+    allowedUpdates: string[] = ["message", "callback_query", "inline_query"],
   ): Promise<boolean> {
     const payload: Record<string, unknown> = {
       url,
@@ -522,6 +524,88 @@ export class TelegramClient {
 
   async deleteStickerSet(name: string): Promise<boolean> {
     return this.call<boolean>("deleteStickerSet", { name });
+  }
+
+  async deleteStickerFromSet(sticker: string): Promise<boolean> {
+    return this.call<boolean>("deleteStickerFromSet", { sticker });
+  }
+
+  async setStickerPositionInSet(sticker: string, position: number): Promise<boolean> {
+    return this.call<boolean>("setStickerPositionInSet", { sticker, position });
+  }
+
+  async setStickerEmojiList(sticker: string, emojiList: string[]): Promise<boolean> {
+    return this.call<boolean>("setStickerEmojiList", {
+      sticker,
+      emoji_list: emojiList,
+    });
+  }
+
+  async setStickerSetThumbnail(params: {
+    name: string;
+    userId: number;
+    thumbnail?: BinaryUpload;
+    format?: "static";
+  }): Promise<boolean> {
+    if (!params.thumbnail) {
+      return this.call<boolean>("setStickerSetThumbnail", {
+        name: params.name,
+        user_id: params.userId,
+        format: params.format ?? "static",
+      });
+    }
+    return this.callMultipart<boolean>("setStickerSetThumbnail", {
+      name: params.name,
+      user_id: String(params.userId),
+      thumbnail: params.thumbnail,
+      format: params.format ?? "static",
+    });
+  }
+
+  async answerInlineQuery(params: {
+    inlineQueryId: string;
+    results: InlineQueryResultArticle[];
+    cacheTime?: number;
+    isPersonal?: boolean;
+    button?: InlineQueryResultsButton;
+  }): Promise<boolean> {
+    const payload: Record<string, unknown> = {
+      inline_query_id: params.inlineQueryId,
+      results: params.results,
+      cache_time: params.cacheTime ?? 10,
+      is_personal: params.isPersonal ?? true,
+    };
+    if (params.button) payload.button = params.button;
+    return this.call<boolean>("answerInlineQuery", payload, 1);
+  }
+
+  async copyMessage(params: {
+    chatId: number;
+    fromChatId: number;
+    messageId: number;
+    replyMarkup?: InlineKeyboardMarkup;
+  }): Promise<{ message_id: number }> {
+    const body: Record<string, unknown> = {
+      chat_id: params.chatId,
+      from_chat_id: params.fromChatId,
+      message_id: params.messageId,
+    };
+    if (params.replyMarkup) body.reply_markup = params.replyMarkup;
+    try {
+      return await this.call<{ message_id: number }>("copyMessage", body, 2);
+    } catch (err) {
+      if (err instanceof TelegramApiError && err.statusCode === 400 && params.replyMarkup) {
+        body.reply_markup = stripKeyboardExtras(params.replyMarkup);
+        return await this.call<{ message_id: number }>("copyMessage", body, 1);
+      }
+      throw err;
+    }
+  }
+
+  async getChat(
+    chatId: string | number,
+  ): Promise<{ id: number; title?: string; username?: string; type: string }> {
+    return this.call("getChat", { chat_id: chatId }, 1);
   }
 
   async getChatMember(chatId: string | number, userId: number): Promise<TgChatMember> {
