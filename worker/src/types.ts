@@ -253,6 +253,15 @@ export interface InlineQueryResultArticle {
   reply_markup?: InlineKeyboardMarkup;
 }
 
+export interface InlineQueryResultCachedSticker {
+  type: "sticker";
+  id: string;
+  sticker_file_id: string;
+  reply_markup?: InlineKeyboardMarkup;
+}
+
+export type InlineQueryResult = InlineQueryResultArticle | InlineQueryResultCachedSticker;
+
 export interface InlineQueryResultsButton {
   text: string;
   start_parameter?: string;

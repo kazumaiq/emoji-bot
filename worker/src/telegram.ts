@@ -3,7 +3,7 @@
 import { stripKeyboardExtras } from "./keyboards.ts";
 import type {
   InlineKeyboardMarkup,
-  InlineQueryResultArticle,
+  InlineQueryResult,
   InlineQueryResultsButton,
   InputSticker,
   TgChatMember,
@@ -586,7 +586,7 @@ export class TelegramClient {
 
   async answerInlineQuery(params: {
     inlineQueryId: string;
-    results: InlineQueryResultArticle[];
+    results: InlineQueryResult[];
     cacheTime?: number;
     isPersonal?: boolean;
     button?: InlineQueryResultsButton;

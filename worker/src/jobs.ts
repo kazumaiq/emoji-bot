@@ -586,9 +586,10 @@ async function stepStickerJob(
       shortName: job.shortName,
       title: job.packTitle,
       itemsCount: allFileIds.length,
+      emojiIds: allFileIds,
     });
   } else {
-    storage.updatePackItems(job.targetPackId!, allFileIds.length);
+    storage.updatePackItems(job.targetPackId!, allFileIds.length, allFileIds);
     pack = storage.getPack(job.targetPackId!, job.userId);
     if (!pack) throw new Error("Target pack not found");
   }

@@ -84,10 +84,14 @@ export function mainMenuKb(): InlineKeyboardMarkup {
 export function groupRedirectKb(botUsername?: string | null): InlineKeyboardMarkup {
   const rows: InlineKeyboardButton[][] = [
     [
-      btn("Вставить пазл сюда", {
+      btn("Мои паки", {
         switchInlineQueryCurrentChat: "",
         icon: E.SHARE,
         style: "primary",
+      }),
+      btn("Стикеры", {
+        switchInlineQueryCurrentChat: "стикеры",
+        icon: E.STICKER,
       }),
     ],
   ];
@@ -219,7 +223,7 @@ export function puzzleDoneKb(pack: PackRecord): InlineKeyboardMarkup {
         }),
       ],
       [
-        btn("Отправить в любой чат", {
+        btn("Поделиться паком", {
           switchInlineQuery: pack.title.slice(0, 24),
           icon: E.SHARE,
           style: "success",
@@ -321,6 +325,12 @@ export function emojiDoneKb(pack: PackRecord): InlineKeyboardMarkup {
     inline_keyboard: [
       [btn("Открыть эмодзи-пак", { url: packUrl(pack), icon: E.LINK_SPARKLE, style: "primary" })],
       [
+        btn("Поделиться паком", {
+          switchInlineQuery: pack.title.slice(0, 24),
+          icon: E.SHARE,
+        }),
+      ],
+      [
         btn("Добавить ещё", { callbackData: `emj:use:${pack.id}`, icon: E.ADD_MORE, style: "success" }),
         btn("Мои паки", { callbackData: "packs:emoji:0", icon: E.CARDS_STACK }),
       ],
@@ -387,6 +397,13 @@ export function stickerDoneKb(pack: PackRecord): InlineKeyboardMarkup {
   return {
     inline_keyboard: [
       [btn("Открыть стикерпак", { url: packUrl(pack), icon: E.LINK_SPARKLE, style: "primary" })],
+      [
+        btn("Стикеры в чат", {
+          switchInlineQuery: `стикеры ${pack.id}`,
+          icon: E.SHARE,
+          style: "success",
+        }),
+      ],
       [
         btn("Добавить ещё", { callbackData: `stk:use:${pack.id}`, icon: E.ADD_MORE, style: "success" }),
         btn("Мои паки", { callbackData: "packs:sticker:0", icon: E.CARDS_STACK }),
@@ -473,7 +490,7 @@ export function packDetailKb(
         icon: E.PUZZLE,
         style: "success",
       }),
-      btn("В другой чат", {
+      btn("Поделиться", {
         switchInlineQuery: pack.title.slice(0, 24),
         icon: E.SHARE,
       }),
@@ -499,12 +516,25 @@ export function packDetailKb(
       btn("Обложка пака", { callbackData: `pack:thumb:${pack.id}`, icon: E.PHOTO }),
       btn("Переименовать", { callbackData: `pack:rename:${pack.id}`, icon: E.EDIT }),
     ]);
+    rows.push([
+      btn("Поделиться", {
+        switchInlineQuery: pack.title.slice(0, 24),
+        icon: E.SHARE,
+      }),
+      btn("Удалить", { callbackData: `pack:delask:${pack.id}`, icon: E.TRASH, style: "danger" }),
+    ]);
   } else {
+    rows.push([
+      btn("Стикеры в чат", {
+        switchInlineQuery: `стикеры ${pack.id}`,
+        icon: E.SHARE,
+        style: "success",
+      }),
+    ]);
     rows.push([
       btn("Добавить ещё", {
         callbackData: `stk:use:${pack.id}`,
         icon: E.ADD_MORE,
-        style: "success",
       }),
       btn("Редактор пака", {
         callbackData: `pack:edit:${pack.id}:0`,
@@ -523,7 +553,7 @@ export function packDetailKb(
       btn("Переименовать", { callbackData: `pack:rename:${pack.id}`, icon: E.EDIT }),
       btn("Удалить", { callbackData: `pack:delask:${pack.id}`, icon: E.TRASH, style: "danger" }),
     ]);
-  } else {
+  } else if (pack.pack_type === "sticker") {
     rows.push([
       btn("Удалить пак", { callbackData: `pack:delask:${pack.id}`, icon: E.TRASH, style: "danger" }),
     ]);

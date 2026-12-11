@@ -82,7 +82,8 @@ import {
   type ChannelCheckStatus,
   type FitMode,
   type ImageInfo,
-  type InlineQueryResultArticle,
+  type InlineQueryResult,
+  type InlineQueryResultCachedSticker,
   type PackType,
   type RequiredChannel,
   type SeamMode,
@@ -538,10 +539,91 @@ export class BotEngine {
       return;
     }
 
-    const query = iq.query.trim().toLowerCase().replaceAll("×", "x");
+    const rawQuery = iq.query.trim();
+    const query = rawQuery.toLowerCase().replaceAll("×", "x");
+
+    // Mode A: Real 512px Stickers Picker (`@bot стикеры`, `@bot стикеры <id|name>`, `@bot stickers`, `@bot stk`)
+    // Telegram never strips real stickers in InlineQueryResultCachedSticker, so users can fire them into ANY chat!
+    const stickerCmdMatch = query.match(/^(?:стикер(?:ы|пак)?|stickers?|stk)(?:\s+(.*))?$/i);
+    if (stickerCmdMatch) {
+      const subFilter = (stickerCmdMatch[1] ?? "").trim();
+      const stickerPacks = this.storage.listPacks(uid, { packType: "sticker", limit: 20 });
+
+      let selectedPacks = stickerPacks;
+      if (subFilter) {
+        if (/^\d+$/.test(subFilter)) {
+          const targetId = Number(subFilter);
+          const byId = stickerPacks.filter((p) => p.id === targetId);
+          selectedPacks =
+            byId.length > 0
+              ? byId
+              : stickerPacks.filter(
+                  (p) =>
+                    p.title.toLowerCase().includes(subFilter) ||
+                    p.short_name.toLowerCase().includes(subFilter),
+                );
+        } else {
+          selectedPacks = stickerPacks.filter(
+            (p) =>
+              p.title.toLowerCase().includes(subFilter) ||
+              p.short_name.toLowerCase().includes(subFilter),
+          );
+        }
+      }
+
+      const stickerResults: InlineQueryResultCachedSticker[] = [];
+      const seenFileIds = new Set<string>();
+      let hydratedSets = 0;
+
+      for (const pack of selectedPacks) {
+        if (stickerResults.length >= 30) break;
+        let fileIds = pack.emoji_ids;
+        if (fileIds.length === 0 && hydratedSets < 4) {
+          hydratedSets++;
+          try {
+            const set = await this.tg.getStickerSet(pack.short_name);
+            fileIds = set.stickers.map((s) => s.file_id).filter(Boolean);
+            this.storage.updatePackItems(pack.id, fileIds.length, fileIds);
+          } catch {
+            fileIds = [];
+          }
+        }
+        for (let idx = 0; idx < fileIds.length && stickerResults.length < 30; idx++) {
+          const fileId = fileIds[idx];
+          if (!fileId || seenFileIds.has(fileId)) continue;
+          seenFileIds.add(fileId);
+          stickerResults.push({
+            type: "sticker",
+            id: `cstk_${pack.id}_${idx}`,
+            sticker_file_id: fileId,
+          });
+        }
+      }
+
+      await this.tg.answerInlineQuery({
+        inlineQueryId: iq.id,
+        results: stickerResults,
+        cacheTime: 5,
+        isPersonal: true,
+        button: {
+          text:
+            stickerResults.length > 0
+              ? "Создать новый стикерпак"
+              : "Создать свой первый стикерпак",
+          start_parameter: "inline_new",
+        },
+      });
+      return;
+    }
+
+    // Mode B: Clean Pack Share Cards (native Telegram addemoji/addstickers preview + 1-tap install button).
+    // IMPORTANT: Per Telegram Bot API 9.4, custom_emoji (<tg-emoji>) and button icon_custom_emoji_id
+    // are stripped in answerInlineQuery for all non-Fragment bots (collapsing to plain 🧩🧩🧩🧩).
+    // Using clean Unicode + bare t.me/addemoji/... URL with link preview ENABLED renders Telegram's
+    // native interactive pack card with real emoji previews and an install button!
     const allPacks = this.storage.listPacks(uid, { limit: 50 });
     const filtered = allPacks.filter((pack) => {
-      if (pack.pack_type !== "sticker" && pack.emoji_ids.length === 0) return false;
+      if (pack.items_count <= 0) return false;
       if (!query) return true;
       const grid = `${pack.grid_cols}x${pack.grid_rows}`;
       const kindKeywords =
@@ -560,40 +642,38 @@ export class BotEngine {
       );
     });
 
-    const results: InlineQueryResultArticle[] = [];
+    const results: InlineQueryResult[] = [];
     for (const pack of filtered.slice(0, 25)) {
+      const url = packUrl(pack);
       if (pack.pack_type === "puzzle" && pack.grid_cols > 0 && pack.grid_rows > 0) {
         const isBanner = pack.title.toLowerCase().startsWith("баннер:");
-        const mosaicHtml = buildPuzzleHtml(
-          pack.emoji_ids,
-          pack.grid_cols,
-          pack.grid_rows,
-          isBanner ? "🔤" : "🧩",
-        );
+        const icon = isBanner ? "🔤" : "🧩";
+        const kindLabel = isBanner ? "Эмодзи-баннер" : "Бесшовный пазл";
         results.push({
           type: "article",
           id: `pzl_${pack.id}`,
-          title: `${isBanner ? "🔤" : "🧩"} ${pack.title}`,
-          description: `Сетка ${pack.grid_cols}×${pack.grid_rows} (${pack.items_count} эмодзи) · Нажми, чтобы отправить`,
+          title: `${icon} ${pack.title}`,
+          description: `${kindLabel} ${pack.grid_cols}×${pack.grid_rows} (${pack.items_count} эмодзи) · Поделиться паком`,
           input_message_content: {
-            message_text: mosaicHtml,
+            message_text: `${icon} <b>${escapeHtml(pack.title)}</b> · сетка ${pack.grid_cols}×${pack.grid_rows}\n${url}`,
             parse_mode: "HTML",
+          },
+          reply_markup: {
+            inline_keyboard: [[{ text: "➕ Добавить эмодзи-пак", url }]],
           },
         });
       } else if (pack.pack_type === "emoji") {
-        const preview = pack.emoji_ids
-          .slice(0, 16)
-          .map((eid) => `<tg-emoji emoji-id="${eid}">✨</tg-emoji>`)
-          .join("");
         results.push({
           type: "article",
           id: `emj_${pack.id}`,
           title: `✨ ${pack.title}`,
-          description: `Эмодзи-пак (${pack.items_count} шт.) · Превью + ссылка`,
+          description: `Эмодзи-пак (${pack.items_count} шт.) · Поделиться паком с превью`,
           input_message_content: {
-            message_text: `${preview}\n<a href="${packUrl(pack)}">${escapeHtml(pack.title)}</a>`,
+            message_text: `✨ <b>${escapeHtml(pack.title)}</b> (${pack.items_count} эмодзи)\n${url}`,
             parse_mode: "HTML",
-            link_preview_options: { is_disabled: true },
+          },
+          reply_markup: {
+            inline_keyboard: [[{ text: "➕ Добавить эмодзи-пак", url }]],
           },
         });
       } else if (pack.pack_type === "sticker") {
@@ -601,10 +681,13 @@ export class BotEngine {
           type: "article",
           id: `stk_${pack.id}`,
           title: `🏷 ${pack.title}`,
-          description: `Стикерпак (${pack.items_count} шт.) · Ссылка на установку`,
+          description: `Стикерпак (${pack.items_count} шт.) · Напиши «стикеры» чтобы слать сами стикеры`,
           input_message_content: {
-            message_text: `${E.STICKER.html()} <a href="${packUrl(pack)}">${escapeHtml(pack.title)}</a>`,
+            message_text: `🏷 <b>${escapeHtml(pack.title)}</b> (${pack.items_count} стикеров)\n${url}`,
             parse_mode: "HTML",
+          },
+          reply_markup: {
+            inline_keyboard: [[{ text: "➕ Добавить стикерпак", url }]],
           },
         });
       }
@@ -618,8 +701,8 @@ export class BotEngine {
       button: {
         text:
           results.length > 0
-            ? "Создать новый пазл или баннер"
-            : "Создать первый пазл / баннер в боте",
+            ? "Создать новый пазл, эмодзи или стикер"
+            : "Создать первый пак в студии",
         start_parameter: "inline_new",
       },
     });
@@ -695,7 +778,7 @@ export class BotEngine {
         chatId: message.chat.id,
         text:
           `${E.DIAMOND_SPARKLE.html()} <b>${escapeHtml(this.brandName)}</b> работает в личке с ботом.\n\n` +
-          `<blockquote>${E.SHARE.html()} Чтобы вставить готовый пазл или баннер прямо сюда, просто набери <code>${escapeHtml(handle)} </code> (без слэша <code>/</code>) или нажми кнопку ниже!</blockquote>`,
+          `<blockquote>${E.SHARE.html()} Через инлайн <code>${escapeHtml(handle)} </code> можно поделиться своими паками, а через <code>${escapeHtml(handle)} стикеры</code> — отправлять стикеры прямо сюда!</blockquote>`,
         replyMarkup: groupRedirectKb(botUsername),
       });
       return;
@@ -3087,7 +3170,7 @@ export class BotEngine {
         ? set.stickers
             .map((s) => s.custom_emoji_id)
             .filter((id): id is string => Boolean(id))
-        : undefined;
+        : set.stickers.map((s) => s.file_id).filter(Boolean);
     this.storage.updatePackItems(pack.id, set.stickers.length, emojiIds);
     const freshPack = this.storage.getPack(pack.id, userId) ?? pack;
 
@@ -3222,7 +3305,7 @@ export class BotEngine {
         ? updatedSet.stickers
             .map((s) => s.custom_emoji_id)
             .filter((id): id is string => Boolean(id))
-        : undefined;
+        : updatedSet.stickers.map((s) => s.file_id).filter(Boolean);
     this.storage.updatePackItems(pack.id, updatedSet.stickers.length, emojiIds);
 
     const newPage = Math.floor(clampedTo / EDITOR_PAGE_SIZE);

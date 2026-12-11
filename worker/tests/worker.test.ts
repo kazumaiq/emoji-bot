@@ -75,6 +75,7 @@ import {
   type ChannelCheckStatus,
   type ImageInfo,
   type InlineKeyboardMarkup,
+  type InlineQueryResult,
   type InlineQueryResultArticle,
   type InlineQueryResultsButton,
   type PackRecord,
@@ -1296,7 +1297,7 @@ test("Text Emoji Banners render crisp Cyrillic/Latin across all 6 styles & slice
   assert.equal(stripped.inline_keyboard[0][0].callback_data, "bnr:build");
 });
 
-test("Inline Mode serves personal puzzles & emoji packs, respects search filter and subscription gate", async () => {
+test("Inline Mode serves clean native pack cards (zero stripped <tg-emoji>) and real cached stickers", async () => {
   const storage = createInMemoryStorage();
   storage.ensureUser(100, "alice", "Alice");
   storage.createPackRecord({
@@ -1317,19 +1318,40 @@ test("Inline Mode serves personal puzzles & emoji packs, respects search filter 
     itemsCount: 2,
     emojiIds: ["555", "666"],
   });
+  const stickerPack = storage.createPackRecord({
+    userId: 100,
+    packType: "sticker",
+    shortName: "stk_1_by_bot",
+    title: "Коты 512",
+    itemsCount: 2,
+    // Intentionally empty to verify lazy getStickerSet hydration + caching!
+    emojiIds: [],
+  });
 
   let isSub = false;
+  let getStickerSetCalls = 0;
   const inlineAnswers: Array<{
     inlineQueryId: string;
-    results: InlineQueryResultArticle[];
+    results: InlineQueryResult[];
     button?: InlineQueryResultsButton;
   }> = [];
 
   const mockTg = {
     getChatMember: async () => ({ status: isSub ? "member" : "left" }),
+    getStickerSet: async (name: string) => {
+      getStickerSetCalls++;
+      return {
+        name,
+        title: "Коты 512",
+        stickers: [
+          { file_id: "cat_fid_1", file_unique_id: "cu1", width: 512, height: 512 },
+          { file_id: "cat_fid_2", file_unique_id: "cu2", width: 512, height: 512 },
+        ],
+      };
+    },
     answerInlineQuery: async (params: {
       inlineQueryId: string;
-      results: InlineQueryResultArticle[];
+      results: InlineQueryResult[];
       button?: InlineQueryResultsButton;
     }) => {
       inlineAnswers.push(params);
@@ -1355,15 +1377,31 @@ test("Inline Mode serves personal puzzles & emoji packs, respects search filter 
   assert.equal(inlineAnswers[0].results.length, 0);
   assert.equal(inlineAnswers[0].button?.start_parameter, "inline_sub");
 
-  // 2. Subscribed user with empty query -> both puzzle banner & emoji pack returned
+  // 2. Subscribed user with empty query -> clean native preview pack cards, ZERO <tg-emoji>, ZERO icon_custom_emoji_id!
   isSub = true;
   await engine.handleUpdate({
     update_id: 2,
     inline_query: { id: "iq2", from: { id: 100, first_name: "Alice" }, query: "", offset: "" },
   });
-  assert.equal(inlineAnswers[1].results.length, 2);
-  const bannerRes = inlineAnswers[1].results.find((r) => r.id.startsWith("pzl_"))!;
-  assert.ok(bannerRes.input_message_content.message_text.includes('<tg-emoji emoji-id="111">'));
+  assert.equal(inlineAnswers[1].results.length, 3);
+  for (const res of inlineAnswers[1].results) {
+    assert.equal(res.type, "article");
+    const art = res as InlineQueryResultArticle;
+    assert.ok(
+      !art.input_message_content.message_text.includes("<tg-emoji"),
+      "Inline message must never include <tg-emoji> (Telegram strips it to 🧩 on non-Fragment bots)",
+    );
+    assert.notEqual(
+      art.input_message_content.link_preview_options?.is_disabled,
+      true,
+      "Native Telegram pack link preview must stay enabled",
+    );
+    const btn = art.reply_markup?.inline_keyboard[0]?.[0];
+    assert.ok(btn?.url?.startsWith("https://t.me/add"));
+    assert.equal(btn?.icon_custom_emoji_id, undefined);
+  }
+  const bannerRes = inlineAnswers[1].results.find((r) => r.id.startsWith("pzl_")) as InlineQueryResultArticle;
+  assert.ok(bannerRes.input_message_content.message_text.includes("https://t.me/addemoji/pzl_1_by_bot"));
 
   // 3. Query filter matches only "прайс"
   await engine.handleUpdate({
@@ -1371,7 +1409,34 @@ test("Inline Mode serves personal puzzles & emoji packs, respects search filter 
     inline_query: { id: "iq3", from: { id: 100, first_name: "Alice" }, query: "прайс", offset: "" },
   });
   assert.equal(inlineAnswers[2].results.length, 1);
-  assert.ok(inlineAnswers[2].results[0].title.includes("ПРАЙС"));
+  assert.equal(inlineAnswers[2].results[0].type, "article");
+  assert.ok((inlineAnswers[2].results[0] as InlineQueryResultArticle).title.includes("ПРАЙС"));
+
+  // 4. Sticker picker (`@bot стикеры`) hydrates file_ids lazily and returns pure InlineQueryResultCachedSticker[]
+  await engine.handleUpdate({
+    update_id: 4,
+    inline_query: { id: "iq4", from: { id: 100, first_name: "Alice" }, query: "стикеры", offset: "" },
+  });
+  assert.equal(getStickerSetCalls, 1);
+  assert.equal(inlineAnswers[3].results.length, 2);
+  assert.equal(inlineAnswers[3].results[0].type, "sticker");
+  assert.deepEqual(
+    inlineAnswers[3].results.map((r) => (r.type === "sticker" ? r.sticker_file_id : "")),
+    ["cat_fid_1", "cat_fid_2"],
+  );
+
+  // 5. Subsequent `@bot стикеры <packId>` uses cached file_ids without calling getStickerSet again!
+  await engine.handleUpdate({
+    update_id: 5,
+    inline_query: {
+      id: "iq5",
+      from: { id: 100, first_name: "Alice" },
+      query: `стикеры ${stickerPack.id}`,
+      offset: "",
+    },
+  });
+  assert.equal(getStickerSetCalls, 1, "Cached sticker file_ids should avoid repeat getStickerSet calls");
+  assert.equal(inlineAnswers[4].results.length, 2);
 });
 
 test("Clean Album Receiver debounces media_group_id in Emoji Studio, Quick Upload, and Puzzle mode", async () => {
@@ -1895,7 +1960,7 @@ test("End-to-end Text Banner Studio builds custom emoji pack via alarm job and s
   const uploadedTiles: number[] = [];
   let createdShortName = "";
   const sentMessages: Array<{ text: string }> = [];
-  const inlineResults: InlineQueryResultArticle[][] = [];
+  const inlineResults: InlineQueryResult[][] = [];
 
   const mockTg = {
     getMe: async () => ({ id: 999, is_bot: true, first_name: "Bot", username: "studio_test_bot" }),
@@ -1931,7 +1996,7 @@ test("End-to-end Text Banner Studio builds custom emoji pack via alarm job and s
         custom_emoji_id: `bnr_eid_${idx}`,
       })),
     }),
-    answerInlineQuery: async (p: { results: InlineQueryResultArticle[] }) => {
+    answerInlineQuery: async (p: { results: InlineQueryResult[] }) => {
       inlineResults.push(p.results);
       return true;
     },
@@ -2011,14 +2076,18 @@ test("End-to-end Text Banner Studio builds custom emoji pack via alarm job and s
   assert.ok(createdShortName.endsWith("_by_studio_test_bot"));
   assert.ok(sentMessages.some((m) => m.text.includes('<tg-emoji emoji-id="bnr_eid_1">')));
 
-  // 4. Immediately searchable via Inline Mode!
+  // 4. Immediately searchable via Inline Mode as a clean pack share card (zero stripped <tg-emoji>)!
   await engine.handleUpdate({
     update_id: 5,
     inline_query: { id: "iq_bnr", from: { id: 303, first_name: "Designer" }, query: "прайс", offset: "" },
   });
   assert.equal(inlineResults.length, 1);
   assert.equal(inlineResults[0].length, 1);
-  assert.ok(inlineResults[0][0].title.includes("Баннер: ПРАЙС"));
+  assert.equal(inlineResults[0][0].type, "article");
+  const bnrArticle = inlineResults[0][0] as InlineQueryResultArticle;
+  assert.ok(bnrArticle.title.includes("Баннер: ПРАЙС"));
+  assert.ok(!bnrArticle.input_message_content.message_text.includes("<tg-emoji"));
+  assert.ok(bnrArticle.input_message_content.message_text.includes("https://t.me/addemoji/"));
 });
 
 test("Group chats ignore photos/text and redirect explicit /cmd@bot calls to DM + inline picker", async () => {
@@ -2061,7 +2130,7 @@ test("Group chats ignore photos/text and redirect explicit /cmd@bot calls to DM 
   });
   assert.equal(sentMessages.length, 0);
 
-  // 2. Explicit /packs@CXRNERBOT in group -> tidy redirect card with inline button, NOT full studio menu
+  // 2. Explicit /packs@CXRNERBOT in group -> tidy redirect card with inline buttons, NOT full studio menu
   await engine.handleUpdate({
     update_id: 2,
     message: {
@@ -2075,6 +2144,7 @@ test("Group chats ignore photos/text and redirect explicit /cmd@bot calls to DM 
   assert.equal(sentMessages.length, 1);
   assert.ok(sentMessages[0].text.includes("@CXRNERBOT"));
   assert.equal(sentMessages[0].markup?.inline_keyboard[0][0].switch_inline_query_current_chat, "");
+  assert.equal(sentMessages[0].markup?.inline_keyboard[0][1].switch_inline_query_current_chat, "стикеры");
   assert.equal(sentMessages[0].markup?.inline_keyboard[1][0].url, "https://t.me/CXRNERBOT");
 
   // 3. Stale button press inside group -> alert directing user to private DM
