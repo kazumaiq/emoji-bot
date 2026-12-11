@@ -355,32 +355,17 @@ export class BotEngine {
     return { allSubscribed, statuses };
   }
 
-  private buildAdminSubErrorHint(userId: number, statuses: ChannelCheckStatus[]): string | null {
-    if (!this.adminIds.has(userId)) return null;
-    const errored = statuses.filter((s) => Boolean(s.error));
-    if (errored.length === 0) return null;
-    const lines = errored.map(
-      (s) =>
-        `• <code>${escapeHtml(s.channel.chatId)}</code>: <code>${escapeHtml(s.error!.slice(0, 140))}</code>`,
-    );
-    lines.push(
-      "Добавь бота администратором в указанные каналы (достаточно минимальных прав), иначе Telegram не позволяет проверять подписки.",
-    );
-    return lines.join("\n");
-  }
-
   private async cbCheckSubscription(cb: TgCallbackQuery): Promise<void> {
     const uid = cb.from.id;
     const msg = cb.message;
     const sub = await this.checkUserSubscriptions(uid, true);
 
     if (!sub.allSubscribed) {
-      const adminHint = this.buildAdminSubErrorHint(uid, sub.statuses);
       if (msg) {
         await this.bannerNav.editOrSendScreen(
           msg,
           "home",
-          subscriptionGateCaption(this.brandName, sub.statuses, adminHint),
+          subscriptionGateCaption(this.brandName, sub.statuses),
           subscriptionGateKb(sub.statuses),
         );
       }
@@ -414,7 +399,7 @@ export class BotEngine {
     const text = message.text?.trim() ?? "";
     const cmd = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
 
-    // Always allow admins to inspect stats/diagnostics even before channel admin rights are configured
+    // Always allow admins to inspect stats
     if ((cmd === "/admin" || cmd === "/stats") && this.adminIds.has(uid)) {
       await this.cmdAdminStats(message);
       return;
@@ -423,11 +408,10 @@ export class BotEngine {
     // Require subscriptions to all mandatory channels before any bot usage
     const sub = await this.checkUserSubscriptions(uid, cmd === "/start");
     if (!sub.allSubscribed) {
-      const adminHint = this.buildAdminSubErrorHint(uid, sub.statuses);
       await this.bannerNav.sendScreen(
         message.chat.id,
         "home",
-        subscriptionGateCaption(this.brandName, sub.statuses, adminHint),
+        subscriptionGateCaption(this.brandName, sub.statuses),
         subscriptionGateKb(sub.statuses),
       );
       return;
@@ -709,12 +693,11 @@ export class BotEngine {
 
     const sub = await this.checkUserSubscriptions(uid, false);
     if (!sub.allSubscribed) {
-      const adminHint = this.buildAdminSubErrorHint(uid, sub.statuses);
       if (msg) {
         await this.bannerNav.editOrSendScreen(
           msg,
           "home",
-          subscriptionGateCaption(this.brandName, sub.statuses, adminHint),
+          subscriptionGateCaption(this.brandName, sub.statuses),
           subscriptionGateKb(sub.statuses),
         );
       }

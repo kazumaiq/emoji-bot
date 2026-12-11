@@ -401,7 +401,6 @@ export function infoCaption(brandName: string): string {
 export function subscriptionGateCaption(
   brandName: string,
   statuses: ChannelCheckStatus[],
-  adminErrorHint?: string | null,
 ): string {
   const safeBrand = escapeHtml(brandName);
   const lines = statuses.map(({ channel, subscribed }) => {
@@ -417,17 +416,10 @@ export function subscriptionGateCaption(
         ? "Чтобы пользоваться ботом, подпишись на оба канала:"
         : "Чтобы пользоваться ботом, подпишись на обязательные каналы:";
 
-  let body =
+  return (
     `${E.SHIELD_CHECK.html()} <b>Доступ к студии ${safeBrand}</b>\n\n` +
     `${pluralPrompt}\n\n` +
     `<blockquote>${lines.join("\n")}</blockquote>\n` +
-    `${E.VERIFIED.html()} После подписки нажми кнопку <b>«Проверить подписку»</b> ниже.`;
-
-  if (adminErrorHint) {
-    body +=
-      `\n\n<blockquote>${E.WARNING.html()} <b>Подсказка для админа:</b>\n` +
-      `${adminErrorHint}</blockquote>`;
-  }
-
-  return body;
+    `${E.VERIFIED.html()} После подписки нажми кнопку <b>«Проверить подписку»</b> ниже.`
+  );
 }

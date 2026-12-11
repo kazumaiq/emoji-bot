@@ -620,10 +620,6 @@ test("Mandatory subscription helpers, keyboard, fallback, and HTML caption", () 
   assert.ok(cap.includes("подписан"));
   assert.ok(cap.includes("нужна подписка"));
   assert.ok(!cap.includes("Подсказка для админа"));
-
-  const adminCap = subscriptionGateCaption("EmojiStudio", statuses, "Нужны права админа");
-  assert.ok(adminCap.includes("Подсказка для админа"));
-  assert.ok(adminCap.includes("Нужны права админа"));
 });
 
 test("BotEngine gates messages and callbacks until user subscribes to both required channels", async () => {
@@ -828,7 +824,7 @@ test("BotEngine gates messages and callbacks until user subscribes to both requi
   assert.equal(editedScreens.length, 3);
   assert.ok(editedScreens[2].caption.includes("Настройки студии"));
 
-  // 6. Admin sees diagnostic hint if getChatMember throws (bot not yet admin in channel) & can always run /admin
+  // 6. Clean gate caption (no admin hint) even on getChatMember error, while /admin stays accessible
   memberStates.set(
     "@cxrnermusic:881379104",
     new TelegramApiError("getChatMember", 400, "Bad Request: member list is inaccessible"),
@@ -844,8 +840,8 @@ test("BotEngine gates messages and callbacks until user subscribes to both requi
       text: "/start",
     },
   });
-  assert.ok(sentScreens[2].caption.includes("Подсказка для админа"));
-  assert.ok(sentScreens[2].caption.includes("@cxrnermusic"));
+  assert.ok(!sentScreens[2].caption.includes("Подсказка для админа"));
+  assert.ok(sentScreens[2].caption.includes("https://t.me/cxrnermusic"));
 
   await engine.handleUpdate({
     update_id: 7,
