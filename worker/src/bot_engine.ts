@@ -19,6 +19,7 @@ import {
   backToMenuKb,
   bannerStudioKb,
   emojiStudioKb,
+  groupRedirectKb,
   mainMenuKb,
   packChooserKb,
   packDeleteConfirmKb,
@@ -537,17 +538,25 @@ export class BotEngine {
       return;
     }
 
-    const query = iq.query.trim().toLowerCase();
+    const query = iq.query.trim().toLowerCase().replaceAll("×", "x");
     const allPacks = this.storage.listPacks(uid, { limit: 50 });
     const filtered = allPacks.filter((pack) => {
-      if (pack.pack_type === "sticker") return false;
-      if (pack.emoji_ids.length === 0) return false;
+      if (pack.pack_type !== "sticker" && pack.emoji_ids.length === 0) return false;
       if (!query) return true;
       const grid = `${pack.grid_cols}x${pack.grid_rows}`;
+      const kindKeywords =
+        pack.pack_type === "puzzle"
+          ? pack.title.toLowerCase().startsWith("баннер:")
+            ? "баннер текст пазл"
+            : "пазл мозаика"
+          : pack.pack_type === "emoji"
+            ? "эмодзи emoji"
+            : "стикер стикерпак sticker";
       return (
-        pack.title.toLowerCase().includes(query) ||
+        pack.title.toLowerCase().replaceAll("×", "x").includes(query) ||
         pack.short_name.toLowerCase().includes(query) ||
-        grid.includes(query)
+        grid.includes(query) ||
+        kindKeywords.includes(query)
       );
     });
 
@@ -585,6 +594,17 @@ export class BotEngine {
             message_text: `${preview}\n<a href="${packUrl(pack)}">${escapeHtml(pack.title)}</a>`,
             parse_mode: "HTML",
             link_preview_options: { is_disabled: true },
+          },
+        });
+      } else if (pack.pack_type === "sticker") {
+        results.push({
+          type: "article",
+          id: `stk_${pack.id}`,
+          title: `🏷 ${pack.title}`,
+          description: `Стикерпак (${pack.items_count} шт.) · Ссылка на установку`,
+          input_message_content: {
+            message_text: `${E.STICKER.html()} <a href="${packUrl(pack)}">${escapeHtml(pack.title)}</a>`,
+            parse_mode: "HTML",
           },
         });
       }
@@ -647,7 +667,40 @@ export class BotEngine {
     if (!message.from) return;
     const uid = message.from.id;
     const text = message.text?.trim() ?? "";
-    const cmd = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
+    const firstToken = text.startsWith("/") ? text.split(/\s+/)[0] : "";
+    const cmd = firstToken ? firstToken.split("@")[0].toLowerCase() : "";
+
+    // Never dump personal studio menus or intercept photos inside group / supergroup / channel chats!
+    if (message.chat.type !== "private") {
+      if (!cmd) return;
+      const mentionedTarget = firstToken.includes("@")
+        ? firstToken.split("@")[1]?.toLowerCase() ?? ""
+        : "";
+      let botUsername: string | null = null;
+      try {
+        const me = await this.tg.getMe();
+        botUsername = me.username ?? null;
+      } catch {
+        botUsername = null;
+      }
+      // If command explicitly addresses another bot, ignore completely
+      if (mentionedTarget && botUsername && mentionedTarget !== botUsername.toLowerCase()) {
+        return;
+      }
+      // Only reply in groups when explicitly addressed via /cmd@OurBot
+      if (!mentionedTarget) return;
+
+      const handle = botUsername ? `@${botUsername}` : "бота";
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text:
+          `${E.DIAMOND_SPARKLE.html()} <b>${escapeHtml(this.brandName)}</b> работает в личке с ботом.\n\n` +
+          `<blockquote>${E.SHARE.html()} Чтобы вставить готовый пазл или баннер прямо сюда, просто набери <code>${escapeHtml(handle)} </code> (без слэша <code>/</code>) или нажми кнопку ниже!</blockquote>`,
+        replyMarkup: groupRedirectKb(botUsername),
+      });
+      return;
+    }
+
     const isAdmin = this.adminIds.has(uid);
     const fsmBeforeGate = this.storage.getFsm(uid);
 
@@ -1033,6 +1086,15 @@ export class BotEngine {
     const uid = cb.from.id;
     const msg = cb.message;
 
+    if (msg && msg.chat.type !== "private") {
+      await this.tg.answerCallbackQuery(
+        cb.id,
+        "Студия работает в личных сообщениях с ботом — открой бота в ЛС!",
+        true,
+      );
+      return;
+    }
+
     if (data === "sub:check") {
       await this.cbCheckSubscription(cb);
       return;
@@ -1397,6 +1459,11 @@ export class BotEngine {
     if (data.startsWith("pack:itemshow:")) {
       const parts = data.split(":");
       await this.cbPackItemShow(cb, Number(parts[2]), Number(parts[3]));
+      return;
+    }
+    if (data.startsWith("pack:itemthumb:")) {
+      const parts = data.split(":");
+      await this.cbPackItemThumb(cb, Number(parts[2]), Number(parts[3]));
       return;
     }
     if (data.startsWith("pack:thumbclear:")) {
@@ -3311,6 +3378,35 @@ export class BotEngine {
     await this.tg.answerCallbackQuery(cb.id, `Стикер #${index + 1} отправлен`);
   }
 
+  private async cbPackItemThumb(
+    cb: TgCallbackQuery,
+    packId: number,
+    index: number,
+  ): Promise<void> {
+    const uid = cb.from.id;
+    const pack = this.storage.getPack(packId, uid);
+    if (!pack || !cb.message || pack.pack_type === "sticker") {
+      await this.tg.answerCallbackQuery(cb.id, "Доступно только для эмодзи-паков", true);
+      return;
+    }
+    const set = await this.tg.getStickerSet(pack.short_name);
+    const item = set.stickers[index];
+    if (!item?.custom_emoji_id) {
+      await this.tg.answerCallbackQuery(cb.id, "Эмодзи не найден", true);
+      return;
+    }
+    try {
+      await this.tg.setCustomEmojiStickerSetThumbnail(pack.short_name, item.custom_emoji_id);
+      await this.tg.answerCallbackQuery(cb.id, `Эмодзи #${index + 1} установлен обложкой пака!`);
+    } catch (err) {
+      await this.tg.answerCallbackQuery(
+        cb.id,
+        `Ошибка обложки: ${String(err).slice(0, 120)}`,
+        true,
+      );
+    }
+  }
+
   private async cbPackThumbPrompt(cb: TgCallbackQuery, packId: number): Promise<void> {
     const uid = cb.from.id;
     const pack = this.storage.getPack(packId, uid);
@@ -3362,21 +3458,49 @@ export class BotEngine {
         sharpen: true,
         stem: "thumb",
       });
-      await this.tg.setStickerSetThumbnail({
-        name: pack.short_name,
-        userId: uid,
-        thumbnail: {
-          bytes: thumbAsset.data,
-          filename: thumbAsset.filename,
-          contentType: thumbAsset.mimeExt === "png" ? "image/png" : "image/webp",
-        },
-        format: "static",
-      });
+      const upload = {
+        bytes: thumbAsset.data,
+        filename: thumbAsset.filename,
+        contentType: thumbAsset.mimeExt === "png" ? "image/png" : "image/webp",
+      };
+
+      if (pack.pack_type === "sticker") {
+        await this.tg.setStickerSetThumbnail({
+          name: pack.short_name,
+          userId: uid,
+          thumbnail: upload,
+          format: "static",
+        });
+      } else {
+        // Telegram requires setCustomEmojiStickerSetThumbnail(name, custom_emoji_id) for custom_emoji packs
+        const uploaded = await this.tg.uploadStickerFile(uid, upload, "static");
+        await this.tg.addStickerToSet({
+          userId: uid,
+          name: pack.short_name,
+          sticker: {
+            sticker: uploaded.file_id,
+            format: "static",
+            emoji_list: ["⭐"],
+          },
+        });
+        const set = await this.tg.getStickerSet(pack.short_name);
+        const emojiIds = set.stickers
+          .map((s) => s.custom_emoji_id)
+          .filter((id): id is string => Boolean(id));
+        const newThumbEmojiId = emojiIds[emojiIds.length - 1];
+        if (!newThumbEmojiId) {
+          throw new Error("Не удалось получить ID добавленного эмодзи для обложки");
+        }
+        await this.tg.setCustomEmojiStickerSetThumbnail(pack.short_name, newThumbEmojiId);
+        this.storage.updatePackItems(pack.id, set.stickers.length, emojiIds);
+      }
+
       this.storage.clearFsm(uid);
+      const freshPack = this.storage.getPack(pack.id, uid) ?? pack;
       await this.tg.sendMessage({
         chatId: message.chat.id,
-        text: `<blockquote>${E.CHECK.html()} Обложка пака «<b>${escapeHtml(pack.title)}</b>» успешно обновлена!</blockquote>`,
-        replyMarkup: packDetailKb(pack),
+        text: `<blockquote>${E.CHECK.html()} Обложка пака «<b>${escapeHtml(freshPack.title)}</b>» успешно обновлена!</blockquote>`,
+        replyMarkup: packDetailKb(freshPack),
       });
     } catch (err) {
       await this.tg.sendMessage({
@@ -3394,11 +3518,15 @@ export class BotEngine {
       return;
     }
     try {
-      await this.tg.setStickerSetThumbnail({
-        name: pack.short_name,
-        userId: uid,
-        format: "static",
-      });
+      if (pack.pack_type === "sticker") {
+        await this.tg.setStickerSetThumbnail({
+          name: pack.short_name,
+          userId: uid,
+          format: "static",
+        });
+      } else {
+        await this.tg.setCustomEmojiStickerSetThumbnail(pack.short_name, "");
+      }
       this.storage.clearFsm(uid);
       const banner: BannerName =
         pack.pack_type === "puzzle" ? "puzzle" : pack.pack_type === "emoji" ? "emoji" : "sticker";

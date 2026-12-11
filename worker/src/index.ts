@@ -156,8 +156,19 @@ export class EmojiBotContainer extends DurableObject<Env> {
     return {
       fullUrl,
       secret,
-      sig: `${fullUrl}|${secret ? "1" : "0"}|v3`,
+      sig: `${fullUrl}|${secret ? "1" : "0"}|v4`,
     };
+  }
+
+  private async syncTelegramCommands(tg: TelegramClient): Promise<void> {
+    // Show slash commands ONLY in private chats so we never clutter group chat `/` menus
+    await tg.setMyCommands(BOT_COMMANDS, { type: "all_private_chats" });
+    try {
+      await tg.deleteMyCommands({ type: "all_group_chats" });
+      await tg.deleteMyCommands({ type: "default" });
+    } catch {
+      // non-fatal cleanup
+    }
   }
 
   private async ensureWebhookSetup(origin: string, force: boolean): Promise<Record<string, unknown>> {
@@ -183,7 +194,7 @@ export class EmojiBotContainer extends DurableObject<Env> {
 
     let registeredNow = false;
     if (force || lastSig !== setupSignature) {
-      await tg.setMyCommands(BOT_COMMANDS);
+      await this.syncTelegramCommands(tg);
       await tg.setWebhook(fullUrl, secret, ["message", "callback_query", "inline_query"]);
       storage.setMeta("webhook_sig", setupSignature);
       registeredNow = true;
@@ -192,7 +203,7 @@ export class EmojiBotContainer extends DurableObject<Env> {
     const whInfo = await tg.getWebhookInfo();
     // Double-check Telegram actually points to our URL (in case webhook was cleared externally)
     if (!registeredNow && whInfo.url !== fullUrl) {
-      await tg.setMyCommands(BOT_COMMANDS);
+      await this.syncTelegramCommands(tg);
       await tg.setWebhook(fullUrl, secret, ["message", "callback_query", "inline_query"]);
       storage.setMeta("webhook_sig", setupSignature);
       registeredNow = true;

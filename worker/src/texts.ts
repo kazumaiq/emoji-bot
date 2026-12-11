@@ -552,10 +552,17 @@ export function packItemDetailCaption(params: {
 }
 
 export function packThumbPromptCaption(pack: PackRecord): string {
+  if (pack.pack_type === "sticker") {
+    return (
+      `${E.PHOTO.html()} <b>Обложка стикерпака «${escapeHtml(pack.title)}»</b>\n\n` +
+      `Отправь любую картинку (PNG, фото или стикер) — сделаю миниатюру <code>100×100 px</code> и установлю её как иконку пака в Telegram.\n\n` +
+      `<blockquote>${E.INFO.html()} Или нажми <b>«Сбросить обложку»</b>, чтобы вернуть иконку первого стикера.</blockquote>`
+    );
+  }
   return (
-    `${E.PHOTO.html()} <b>Обложка пака «${escapeHtml(pack.title)}»</b>\n\n` +
-    `Отправь любую картинку (PNG, фото или стикер) — я автоматически сделаю идеальную миниатюру <code>100×100 px</code> и установлю её как иконку пака в списке Telegram.\n\n` +
-    `<blockquote>${E.INFO.html()} Или нажми <b>«Сбросить обложку»</b>, чтобы вернуть стандартную иконку первого элемента.</blockquote>`
+    `${E.PHOTO.html()} <b>Обложка эмодзи-пака «${escapeHtml(pack.title)}»</b>\n\n` +
+    `Отправь любую картинку (PNG, фото или стикер) — я добавлю её в пак в <code>100×100 px</code> и назначу главной иконкой пака в списке Telegram.\n\n` +
+    `<blockquote>${E.IDEA.html()} Совет: любой уже существующий эмодзи можно сделать обложкой в 1 тап через <b>Редактор пака → На обложку</b>.</blockquote>`
   );
 }
 

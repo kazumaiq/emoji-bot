@@ -129,8 +129,21 @@ export class TelegramClient {
     return this.cachedMe;
   }
 
-  async setMyCommands(commands: Array<{ command: string; description: string }>): Promise<boolean> {
-    return this.call<boolean>("setMyCommands", { commands });
+  async setMyCommands(
+    commands: Array<{ command: string; description: string }>,
+    scope?: { type: "default" | "all_private_chats" | "all_group_chats" | "all_chat_administrators" },
+  ): Promise<boolean> {
+    const payload: Record<string, unknown> = { commands };
+    if (scope) payload.scope = scope;
+    return this.call<boolean>("setMyCommands", payload);
+  }
+
+  async deleteMyCommands(
+    scope?: { type: "default" | "all_private_chats" | "all_group_chats" | "all_chat_administrators" },
+  ): Promise<boolean> {
+    const payload: Record<string, unknown> = {};
+    if (scope) payload.scope = scope;
+    return this.call<boolean>("deleteMyCommands", payload, 1);
   }
 
   async setWebhook(
@@ -560,6 +573,15 @@ export class TelegramClient {
       thumbnail: params.thumbnail,
       format: params.format ?? "static",
     });
+  }
+
+  async setCustomEmojiStickerSetThumbnail(
+    name: string,
+    customEmojiId = "",
+  ): Promise<boolean> {
+    const payload: Record<string, unknown> = { name };
+    if (customEmojiId) payload.custom_emoji_id = customEmojiId;
+    return this.call<boolean>("setCustomEmojiStickerSetThumbnail", payload);
   }
 
   async answerInlineQuery(params: {

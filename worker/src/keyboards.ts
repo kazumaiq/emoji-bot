@@ -69,7 +69,7 @@ export function mainMenuKb(): InlineKeyboardMarkup {
         btn("Текст-баннер", { callbackData: "mode:banner", icon: E.TEXT_SPARKLE, style: "primary" }),
       ],
       [
-        btn("Премиум эмодзи", { callbackData: "mode:emoji", icon: E.SMILE_SPARKLE }),
+        btn("Эмодзи-пак", { callbackData: "mode:emoji", icon: E.SMILE_SPARKLE }),
         btn("Стикерпак", { callbackData: "mode:sticker", icon: E.STICKER }),
       ],
       [btn("Мои паки и пазлы", { callbackData: "packs:all:0", icon: E.CARDS_STACK })],
@@ -79,6 +79,28 @@ export function mainMenuKb(): InlineKeyboardMarkup {
       ],
     ],
   };
+}
+
+export function groupRedirectKb(botUsername?: string | null): InlineKeyboardMarkup {
+  const rows: InlineKeyboardButton[][] = [
+    [
+      btn("Вставить пазл сюда", {
+        switchInlineQueryCurrentChat: "",
+        icon: E.SHARE,
+        style: "primary",
+      }),
+    ],
+  ];
+  if (botUsername) {
+    rows.push([
+      btn("Открыть студию в ЛС", {
+        url: `https://t.me/${botUsername.replace(/^@/, "")}`,
+        icon: E.TELEGRAM,
+        style: "success",
+      }),
+    ]);
+  }
+  return { inline_keyboard: rows };
 }
 
 export function backToMenuKb(): InlineKeyboardMarkup {
@@ -92,7 +114,7 @@ export function quickImageKb(): InlineKeyboardMarkup {
     inline_keyboard: [
       [btn("Бесшовный пазл", { callbackData: "quick:puzzle", icon: E.PUZZLE, style: "primary" })],
       [
-        btn("Премиум эмодзи", { callbackData: "quick:emoji", icon: E.SMILE_SPARKLE }),
+        btn("Эмодзи-пак", { callbackData: "quick:emoji", icon: E.SMILE_SPARKLE }),
         btn("В стикерпак", { callbackData: "quick:sticker", icon: E.STICKER }),
       ],
       [btn("Отмена", { callbackData: "nav:home", icon: E.CROSS, style: "danger" })],
@@ -598,6 +620,13 @@ export function packItemDetailKb(params: {
       btn("Показать стикер", {
         callbackData: `pack:itemshow:${packId}:${index}:${page}`,
         icon: E.EYE,
+      }),
+    );
+  } else {
+    actionRow.push(
+      btn("На обложку", {
+        callbackData: `pack:itemthumb:${packId}:${index}:${page}`,
+        icon: E.PHOTO,
       }),
     );
   }

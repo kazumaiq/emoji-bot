@@ -1523,8 +1523,27 @@ test("Pack Editor supports reorder, delete item, change tag, and custom 100x100 
       return true;
     },
     setStickerSetThumbnail: async (p: { thumbnail?: { bytes: Uint8Array } }) => {
-      apiCalls.push("thumb");
+      apiCalls.push("thumb_regular");
       uploadedThumbBytes = p.thumbnail?.bytes ?? null;
+      return true;
+    },
+    uploadStickerFile: async (_uid: number, asset: { bytes: Uint8Array }) => {
+      uploadedThumbBytes = asset.bytes;
+      return { file_id: "thumb_uploaded_fid" };
+    },
+    addStickerToSet: async () => {
+      liveStickers.push({
+        file_id: "sf_thumb",
+        file_unique_id: "su_thumb",
+        width: 100,
+        height: 100,
+        emoji: "⭐",
+        custom_emoji_id: "e_thumb",
+      });
+      return true;
+    },
+    setCustomEmojiStickerSetThumbnail: async (_name: string, emojiId = "") => {
+      apiCalls.push(`custom_thumb:${emojiId}`);
       return true;
     },
     downloadFile: async () => samplePng,
@@ -1629,27 +1648,39 @@ test("Pack Editor supports reorder, delete item, change tag, and custom 100x100 
   });
   assert.equal(liveStickers.length, 1);
 
-  // 6. Set custom pack cover thumbnail
+  // 6. Set existing item #1 as cover via pack:itemthumb
   await engine.handleUpdate({
     update_id: 7,
+    callback_query: {
+      id: "c6a",
+      from: { id: 77, first_name: "Carol" },
+      data: `pack:itemthumb:${pack.id}:0:0`,
+      message: { message_id: 50, chat: { id: 77, type: "private" }, date: 7 },
+    },
+  });
+  assert.ok(apiCalls.includes("custom_thumb:e2"));
+
+  // 7. Upload new image as custom emoji pack cover -> calls setCustomEmojiStickerSetThumbnail
+  await engine.handleUpdate({
+    update_id: 8,
     callback_query: {
       id: "c6",
       from: { id: 77, first_name: "Carol" },
       data: `pack:thumb:${pack.id}`,
-      message: { message_id: 50, chat: { id: 77, type: "private" }, date: 7 },
+      message: { message_id: 50, chat: { id: 77, type: "private" }, date: 8 },
     },
   });
   await engine.handleUpdate({
-    update_id: 8,
+    update_id: 9,
     message: {
       message_id: 52,
       from: { id: 77, first_name: "Carol" },
       chat: { id: 77, type: "private" },
-      date: 8,
+      date: 9,
       photo: [{ file_id: "thumb_src", file_unique_id: "tu1", width: 32, height: 32 }],
     },
   });
-  assert.ok(apiCalls.includes("thumb"));
+  assert.ok(apiCalls.includes("custom_thumb:e_thumb"));
   assert.ok(uploadedThumbBytes && uploadedThumbBytes.length > 0);
   assert.ok(packDetailKb(pack).inline_keyboard.flat().some((b) => b.callback_data?.startsWith("pack:edit:")));
   assert.ok(packEditorKb({ pack, items: [{ index: 0, emoji: "💎" }], page: 0, totalPages: 1 }));
@@ -1988,5 +2019,80 @@ test("End-to-end Text Banner Studio builds custom emoji pack via alarm job and s
   assert.equal(inlineResults.length, 1);
   assert.equal(inlineResults[0].length, 1);
   assert.ok(inlineResults[0][0].title.includes("Баннер: ПРАЙС"));
+});
+
+test("Group chats ignore photos/text and redirect explicit /cmd@bot calls to DM + inline picker", async () => {
+  const storage = createInMemoryStorage();
+  const sentMessages: Array<{ chatId: number; text: string; markup?: InlineKeyboardMarkup }> = [];
+  const cbAlerts: Array<{ text?: string; alert: boolean }> = [];
+
+  const mockTg = {
+    getMe: async () => ({ id: 999, is_bot: true, first_name: "Emoji Build", username: "CXRNERBOT" }),
+    sendMessage: async (p: { chatId: number; text: string; replyMarkup?: InlineKeyboardMarkup }) => {
+      sentMessages.push({ chatId: p.chatId, text: p.text, markup: p.replyMarkup });
+      return { message_id: 700, chat: { id: p.chatId, type: "supergroup" }, date: 1 };
+    },
+    answerCallbackQuery: async (_id: string, text?: string, alert = false) => {
+      cbAlerts.push({ text, alert });
+      return true;
+    },
+  } as unknown as TelegramClient;
+
+  const engine = new BotEngine(
+    mockTg,
+    storage as unknown as BotStorage,
+    {} as BannerNav,
+    "EmojiStudio",
+    async () => {},
+    new Set(),
+    [],
+  );
+
+  // 1. Random photo posted in a public group chat -> completely ignored (0 replies!)
+  await engine.handleUpdate({
+    update_id: 1,
+    message: {
+      message_id: 1,
+      from: { id: 500, first_name: "Member" },
+      chat: { id: -100999, type: "supergroup" },
+      date: 1,
+      photo: [{ file_id: "grp_photo", file_unique_id: "gu1", width: 800, height: 600 }],
+    },
+  });
+  assert.equal(sentMessages.length, 0);
+
+  // 2. Explicit /packs@CXRNERBOT in group -> tidy redirect card with inline button, NOT full studio menu
+  await engine.handleUpdate({
+    update_id: 2,
+    message: {
+      message_id: 2,
+      from: { id: 500, first_name: "Member" },
+      chat: { id: -100999, type: "supergroup" },
+      date: 2,
+      text: "/packs@CXRNERBOT",
+    },
+  });
+  assert.equal(sentMessages.length, 1);
+  assert.ok(sentMessages[0].text.includes("@CXRNERBOT"));
+  assert.equal(sentMessages[0].markup?.inline_keyboard[0][0].switch_inline_query_current_chat, "");
+  assert.equal(sentMessages[0].markup?.inline_keyboard[1][0].url, "https://t.me/CXRNERBOT");
+
+  // 3. Stale button press inside group -> alert directing user to private DM
+  await engine.handleUpdate({
+    update_id: 3,
+    callback_query: {
+      id: "cb_grp",
+      from: { id: 500, first_name: "Member" },
+      data: "nav:home",
+      message: { message_id: 700, chat: { id: -100999, type: "supergroup" }, date: 3 },
+    },
+  });
+  assert.equal(cbAlerts.length, 1);
+  assert.equal(cbAlerts[0].alert, true);
+  assert.ok(cbAlerts[0].text?.includes("личных сообщениях"));
+
+  // 4. Main menu Row 2 button is compact so it never truncates on iPhone
+  const menu = mainMenuKb();
+  assert.equal(menu.inline_keyboard[1][0].text, "Эмодзи-пак");
 });
 
