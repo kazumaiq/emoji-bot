@@ -18,7 +18,9 @@ import { E, getEffectId, nextEffectKey } from "../src/emojis.ts";
 import {
   CUSTOM_EMOJI_SIZE,
   STICKER_MAX_SIDE,
+  applyCrispSharpen,
   decodeImage,
+  detectImageFormat,
   inspectImageHeader,
   makeCustomEmoji,
   makeSticker,
@@ -27,11 +29,14 @@ import {
   recommendGrid,
   registerDefaultCodecs,
   renderPuzzlePreview,
+  resizeRgba,
   slicePuzzleTile,
   smearTransparentEdges,
+  trimTransparentBorders,
 } from "../src/image_engine.ts";
 import { generatePackShortName } from "../src/jobs.ts";
 import {
+  emojiStudioKb,
   mainMenuKb,
   puzzleConfigKb,
   settingsKb,
@@ -44,6 +49,7 @@ import type { BotStorage } from "../src/storage.ts";
 import { TelegramApiError, type TelegramClient } from "../src/telegram.ts";
 import {
   buildPuzzleHtml,
+  emojiStudioCaption,
   escapeHtml,
   mainMenuCaption,
   renderProgressBar,
@@ -124,12 +130,12 @@ registerDefaultCodecs({
     const m = await webpEncP;
     const lossless = opts.lossless ? 1 : 0;
     const res = m.encode(img.data, img.width, img.height, {
-      quality: opts.quality ?? (lossless ? 100 : 90),
+      quality: opts.quality ?? (lossless ? 60 : 92),
       target_size: 0,
       target_PSNR: 0,
-      method: 4,
+      method: lossless ? 2 : 4,
       sns_strength: 50,
-      filter_strength: 60,
+      filter_strength: lossless ? 60 : 35,
       filter_sharpness: 0,
       filter_type: 1,
       partitions: 0,
@@ -150,7 +156,7 @@ registerDefaultCodecs({
       low_memory: 0,
       near_lossless: 100,
       use_delta_palette: 0,
-      use_sharp_yuv: 0,
+      use_sharp_yuv: lossless ? 0 : 1,
     });
     assert.ok(res);
     return new Uint8Array(res);
@@ -262,7 +268,7 @@ img.save(buf, format="WEBP", lossless=True)
   assert.equal(decWebp.info.hasAlpha, true);
 });
 
-test("makeCustomEmoji produces strict 100x100 PNG with preserved alpha & smeared edges", async () => {
+test("makeCustomEmoji produces strict 100x100 Lossless WebP with auto-trim, preserved alpha & smeared edges", async () => {
   const png = makePillowFixture(`
 img = Image.new("RGBA", (400, 200), (0, 0, 0, 0))
 ImageDraw.Draw(img).rounded_rectangle((40, 20, 360, 180), radius=30, fill=(255, 50, 100, 255))
@@ -271,24 +277,31 @@ img.save(buf, format="PNG")
   const fitEmoji = await makeCustomEmoji(png, { fitMode: "fit", sharpen: true });
   assert.equal(fitEmoji.width, CUSTOM_EMOJI_SIZE);
   assert.equal(fitEmoji.height, CUSTOM_EMOJI_SIZE);
+  assert.equal(fitEmoji.mimeExt, "webp");
+  assert.equal(detectImageFormat(fitEmoji.data), "WEBP");
   assert.ok(fitEmoji.data.byteLength <= 500 * 1024);
 
-  const decoded = await decodePng(fitEmoji.data);
+  const { image: decoded } = await decodeImage(fitEmoji.data);
   assert.equal(decoded.width, 100);
   assert.equal(decoded.height, 100);
   // Top-left corner must remain transparent (alpha=0) in fit mode
   assert.equal(decoded.data[3], 0);
-  // Center must be opaque red-pink
+  // Auto-trim maximizes subject width to full 100px (pixel at x=1, y=50 must be opaque!)
+  assert.equal(decoded.data[(50 * 100 + 1) * 4 + 3], 255);
+  // Center must be opaque red-pink with zero halo distortion
   const mid = (50 * 100 + 50) * 4;
   assert.equal(decoded.data[mid + 3], 255);
-  assert.ok(decoded.data[mid] > 200);
+  assert.equal(decoded.data[mid], 255);
+  assert.equal(decoded.data[mid + 1], 50);
+  assert.equal(decoded.data[mid + 2], 100);
 
   const coverEmoji = await makeCustomEmoji(png, { fitMode: "cover", sharpen: false });
   assert.equal(coverEmoji.width, 100);
   assert.equal(coverEmoji.height, 100);
+  assert.equal(coverEmoji.mimeExt, "webp");
 });
 
-test("makeSticker produces 512px longest side with outline, rounded corners, shadow & square fit", async () => {
+test("makeSticker produces 512px longest side Lossless WebP with outline, rounded corners, shadow & square fit", async () => {
   const png = makePillowFixture(`
 img = Image.new("RGBA", (600, 300), (0, 0, 0, 0))
 ImageDraw.Draw(img).ellipse((40, 20, 560, 280), fill=(90, 200, 255, 255))
@@ -297,6 +310,8 @@ img.save(buf, format="PNG")
   const basic = await makeSticker(png, { outlinePx: 0, roundedCorners: false, shadow: false });
   assert.equal(Math.max(basic.width, basic.height), STICKER_MAX_SIDE);
   assert.ok(basic.width <= 512 && basic.height <= 512);
+  assert.equal(basic.mimeExt, "webp");
+  assert.equal(detectImageFormat(basic.data), "WEBP");
   assert.ok(basic.data.byteLength <= 500 * 1024);
 
   const styled = await makeSticker(png, {
@@ -307,10 +322,11 @@ img.save(buf, format="PNG")
   });
   assert.equal(styled.width, 512);
   assert.equal(styled.height, 512);
+  assert.equal(styled.mimeExt, "webp");
   assert.ok(styled.data.byteLength <= 500 * 1024);
 });
 
-test("Puzzle slicing (seamless 0px & text_safe 3px) + live preview rendering", async () => {
+test("Puzzle slicing (seamless 0px & text_safe 3px) outputs Lossless WebP + live preview rendering", async () => {
   const jpg = makePillowFixture(`
 img = Image.new("RGB", (800, 600), (20, 30, 50))
 ImageDraw.Draw(img).ellipse((100, 80, 700, 520), fill=(240, 120, 60))
@@ -330,31 +346,127 @@ img.save(buf, format="JPEG", quality=90)
     const tile = await slicePuzzleTile(canvas, 4, 3, i, "seamless");
     assert.equal(tile.width, 100);
     assert.equal(tile.height, 100);
-    assert.equal(isPng(tile.data), true);
+    assert.equal(tile.mimeExt, "webp");
+    assert.equal(detectImageFormat(tile.data), "WEBP");
   }
   const elapsed = performance.now() - t0;
-  console.log(`4x3 seamless puzzle (decode+resize+sharpen+12 tiles PNG): ${elapsed.toFixed(1)} ms`);
+  console.log(`4x3 seamless puzzle (decode+resize+sharpen+12 tiles Lossless WebP): ${elapsed.toFixed(1)} ms`);
 
-  // Text-safe 3px mode
+  // Text-safe 3px mode (cover mode places opaque image right at x=3, y=3)
   const canvasTs = await preparePuzzleCanvas(jpg, 3, 2, {
-    fitMode: "fit",
+    fitMode: "cover",
     seamMode: "text_safe",
     sharpen: false,
   });
   assert.equal(canvasTs.width, 3 * 94);
   assert.equal(canvasTs.height, 2 * 94);
   const tsTile = await slicePuzzleTile(canvasTs, 3, 2, 0, "text_safe");
-  const decTile = await decodePng(tsTile.data);
+  assert.equal(tsTile.mimeExt, "webp");
+  const { image: decTile } = await decodeImage(tsTile.data);
   assert.equal(decTile.width, 100);
   assert.equal(decTile.height, 100);
-  // Outer 3px padding must be transparent (alpha=0)
-  assert.equal(decTile.data[3], 0);
+  // Outer 3px padding must be transparent (alpha=0) AND keep exact smeared RGB through lossless WebP
+  const padPx = (50 * 100 + 2) * 4;
+  assert.equal(decTile.data[padPx + 3], 0);
+  assert.ok(decTile.data[padPx] > 0 || decTile.data[padPx + 1] > 0 || decTile.data[padPx + 2] > 0);
 
   // Preview rendering
   const preview = await renderPuzzlePreview(jpg, 4, 3, { fitMode: "fit" });
   assert.equal(isPng(preview), true);
   const decPrev = await decodePng(preview);
   assert.ok(decPrev.width > 0 && decPrev.height > 0);
+});
+
+test("Alpha-aware sharpen produces zero edge halo, linear-light downscale preserves bright lines, and monochrome UI is unambiguous", () => {
+  // 1. Uniform colored square on transparent background: alpha-aware sharpen MUST NOT brighten edges
+  const sq: RgbaImage = {
+    width: 16,
+    height: 16,
+    data: new Uint8ClampedArray(16 * 16 * 4),
+  };
+  for (let y = 4; y < 12; y++) {
+    for (let x = 4; x < 12; x++) {
+      const i = (y * 16 + x) * 4;
+      sq.data[i] = 120;
+      sq.data[i + 1] = 80;
+      sq.data[i + 2] = 180;
+      sq.data[i + 3] = 255;
+    }
+  }
+  const sharpened = applyCrispSharpen(sq, 0.5, 1);
+  // Edge pixel (4, 4) bordering transparent pixels must stay exact (120, 80, 180), NOT blown out
+  const edge = (4 * 16 + 4) * 4;
+  assert.equal(sharpened.data[edge], 120);
+  assert.equal(sharpened.data[edge + 1], 80);
+  assert.equal(sharpened.data[edge + 2], 180);
+  assert.equal(sharpened.data[edge + 3], 255);
+
+  // 2. Linear-light downscale preserves luminance of alternating 1px white/black stripes (~186 sRGB, not crushed 127)
+  const stripes: RgbaImage = {
+    width: 64,
+    height: 64,
+    data: new Uint8ClampedArray(64 * 64 * 4),
+  };
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 64; x++) {
+      const i = (y * 64 + x) * 4;
+      const v = x % 2 === 0 ? 255 : 0;
+      stripes.data[i] = v;
+      stripes.data[i + 1] = v;
+      stripes.data[i + 2] = v;
+      stripes.data[i + 3] = 255;
+    }
+  }
+  const down = resizeRgba(stripes, 16, 16);
+  const centerLuma = down.data[(8 * 16 + 8) * 4];
+  assert.ok(centerLuma >= 170 && centerLuma <= 200, `expected linear-light ~186, got ${centerLuma}`);
+
+  // 3. trimTransparentBorders tightly strips empty padding
+  const trimmed = trimTransparentBorders(sq, 2);
+  assert.equal(trimmed.width, 8);
+  assert.equal(trimmed.height, 8);
+
+  // 4. Wide logo recommends wide banner grid without wasted empty rows
+  const [bannerCols, bannerRows] = recommendGrid(1200, 400);
+  assert.ok(bannerCols >= 3 && bannerCols / bannerRows >= 2.5);
+
+  // 5. Monochrome mask toggle is never truncated, sits on its own row, and warns clearly when enabled
+  const kbOff = emojiStudioKb({
+    queuedCount: 1,
+    fitMode: "fit",
+    needsRepainting: false,
+    sharpen: true,
+    isExistingPack: false,
+  });
+  const monoRowOff = kbOff.inline_keyboard.find((r) =>
+    r.some((b) => b.callback_data === "emj:toggle:repaint"),
+  );
+  assert.ok(monoRowOff && monoRowOff.length === 1);
+  assert.ok(monoRowOff[0].text.includes("Монохром-маска"));
+  assert.equal(monoRowOff[0].style, undefined);
+
+  const kbOn = emojiStudioKb({
+    queuedCount: 1,
+    fitMode: "fit",
+    needsRepainting: true,
+    sharpen: true,
+    isExistingPack: false,
+  });
+  const monoRowOn = kbOn.inline_keyboard.find((r) =>
+    r.some((b) => b.callback_data === "emj:toggle:repaint"),
+  );
+  assert.equal(monoRowOn?.[0].style, "danger");
+
+  const capOn = emojiStudioCaption({
+    queuedCount: 1,
+    fitMode: "fit",
+    needsRepainting: true,
+    sharpen: true,
+    fallbackEmoji: "✨",
+    isExistingPack: false,
+  });
+  assert.ok(capOn.includes("Монохром-маска"));
+  assert.ok(capOn.includes("1 цветом"));
 });
 
 test("Edge-smearing propagates RGB to transparent neighbors without changing alpha", () => {

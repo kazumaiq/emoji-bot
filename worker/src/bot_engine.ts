@@ -7,6 +7,8 @@ import {
   parseGridText,
   recommendGrid,
   renderPuzzlePreview,
+  renderPuzzlePreviewFromRgba,
+  trimTransparentBorders,
 } from "./image_engine.ts";
 import { MAX_EMOJI_PACK_ITEMS, MAX_STICKER_PACK_ITEMS } from "./jobs.ts";
 import {
@@ -218,7 +220,9 @@ export class BotEngine {
       fileId = doc.file_id;
       fileSize = doc.file_size;
     } else if (message.photo && message.photo.length > 0) {
-      const largest = message.photo[message.photo.length - 1];
+      const largest = message.photo.reduce((best, cur) =>
+        cur.width * cur.height > best.width * best.height ? cur : best,
+      );
       fileId = largest.file_id;
       fileSize = largest.file_size;
       hintInfo = {
@@ -1209,7 +1213,9 @@ export class BotEngine {
     editExisting: boolean,
   ): Promise<void> {
     const user = this.storage.getUser(userId);
-    const [recCols, recRows] = recommendGrid(info.width, info.height);
+    const { image: decoded } = await decodeImage(rawBytes);
+    const trimmed = trimTransparentBorders(decoded, 2);
+    const [recCols, recRows] = recommendGrid(trimmed.width, trimmed.height);
     const fitMode = user.default_puzzle_fit;
     const seamMode = user.default_puzzle_seam;
     const sharpen = user.sharpen_enabled;
@@ -1219,7 +1225,7 @@ export class BotEngine {
       JSON.stringify({ fileId, info }),
     );
 
-    const previewBytes = await renderPuzzlePreview(rawBytes, recCols, recRows, { fitMode });
+    const previewBytes = await renderPuzzlePreviewFromRgba(trimmed, recCols, recRows, { fitMode });
     const caption = puzzleConfigCaption({
       info,
       cols: recCols,
@@ -1764,6 +1770,7 @@ export class BotEngine {
     const uid = cb.from.id;
     const { data } = this.storage.getFsm(uid);
     let toast = "Обновлено";
+    let showAlert = false;
 
     if (field === "fit") {
       const nxt: FitMode = data.fit_mode === "cover" ? "fit" : "cover";
@@ -1776,13 +1783,19 @@ export class BotEngine {
     } else if (field === "repaint") {
       const nxt = !Boolean(data.needs_repainting);
       this.storage.updateFsmData(uid, { needs_repainting: nxt });
-      toast = nxt ? "Адаптивный цвет включён" : "Оригинальные цвета";
+      if (nxt) {
+        toast =
+          "Внимание: монохром-маска перекрашивает ВСЮ картинку в один сплошной цвет (белый/акцент). Используй только для плоских контурных иконок! Для цветных логотипов и фото оставь Выкл.";
+        showAlert = true;
+      } else {
+        toast = "Оригинальные цвета включены";
+      }
     }
 
     if (cb.message) {
       await this.refreshEmojiPanel(cb.message.chat.id, cb.message.message_id, uid);
     }
-    await this.tg.answerCallbackQuery(cb.id, toast);
+    await this.tg.answerCallbackQuery(cb.id, toast, showAlert);
   }
 
   private async onEmojiTitle(message: TgMessage, text: string): Promise<void> {

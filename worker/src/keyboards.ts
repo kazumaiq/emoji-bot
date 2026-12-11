@@ -203,7 +203,7 @@ export function emojiStudioKb(params: {
   }
 
   rows.push([
-    btn(params.fitMode === "fit" ? "Вписать: Fit" : "Заполнить: Crop", {
+    btn(params.fitMode === "fit" ? "Режим: Fit" : "Режим: Crop", {
       callbackData: "emj:toggle:fit",
       icon: E.CROP,
     }),
@@ -213,23 +213,25 @@ export function emojiStudioKb(params: {
     }),
   ]);
 
-  const extraRow: InlineKeyboardButton[] = [];
   if (!params.isExistingPack) {
-    extraRow.push(
-      btn(params.needsRepainting ? "Адаптивный: Вкл" : "Адаптивный: Выкл", {
-        callbackData: "emj:toggle:repaint",
-        icon: E.PIPETTE,
-      }),
-    );
-    extraRow.push(btn("Название", { callbackData: "emj:title", icon: E.PENCIL }));
-  }
-  extraRow.push(btn("Тег-эмодзи", { callbackData: "emj:tag", icon: E.EDIT_EMOJI }));
-
-  if (extraRow.length === 3) {
-    rows.push(extraRow.slice(0, 2));
-    rows.push([extraRow[2]]);
+    rows.push([
+      btn("Название", { callbackData: "emj:title", icon: E.PENCIL }),
+      btn("Тег-эмодзи", { callbackData: "emj:tag", icon: E.EDIT_EMOJI }),
+    ]);
+    rows.push([
+      btn(
+        params.needsRepainting
+          ? "Монохром-маска (ч/б): Вкл"
+          : "Монохром-маска (ч/б): Выкл",
+        {
+          callbackData: "emj:toggle:repaint",
+          icon: E.PIPETTE,
+          style: params.needsRepainting ? "danger" : undefined,
+        },
+      ),
+    ]);
   } else {
-    rows.push(extraRow);
+    rows.push([btn("Тег-эмодзи", { callbackData: "emj:tag", icon: E.EDIT_EMOJI })]);
   }
 
   const footer: InlineKeyboardButton[] = [];

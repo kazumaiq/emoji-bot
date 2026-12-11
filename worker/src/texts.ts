@@ -210,15 +210,15 @@ export function emojiStudioCaption(params: {
   const fitLabel =
     params.fitMode === "fit" ? "Вписать (сохранить пропорции)" : "Заполнить квадрат (Crop)";
   const adaptLabel = params.needsRepainting
-    ? "Вкл (адаптивный цвет)"
-    : "Выкл (оригинальные цвета)";
+    ? "Монохром-маска (Telegram зальёт силуэт 1 цветом!)"
+    : "Оригинальный (полноцветный)";
   const sharpLabel = params.sharpen ? "Вкл (HD)" : "Выкл";
   const repaintRow = params.isExistingPack
     ? ""
-    : `\n${E.PIPETTE.html()} Адаптивный цвет: <b>${adaptLabel}</b>`;
+    : `\n${E.PIPETTE.html()} Цвет: <b>${adaptLabel}</b>`;
 
   return (
-    `${E.SMILE_SPARKLE.html()} <b>Студия Премиум Эмодзи (100×100 px)</b>\n\n` +
+    `${E.SMILE_SPARKLE.html()} <b>Студия Премиум Эмодзи (100×100 · Lossless)</b>\n\n` +
     `<blockquote>` +
     `${E.FOLDER.html()} Пак: <b>${packLabel}</b>\n` +
     `${E.CARDS_STACK.html()} Загружено в очередь: <b>${params.queuedCount}</b> шт.\n` +
@@ -227,7 +227,7 @@ export function emojiStudioCaption(params: {
     `${repaintRow}\n` +
     `${E.TAG.html()} Символ-тег: <b>${escapeHtml(params.fallbackEmoji)}</b>` +
     `</blockquote>\n` +
-    `${E.UPLOAD.html()} Отправляй PNG-файлы, фото или стикеры (можно пачкой), ` +
+    `${E.UPLOAD.html()} Отправляй <b>PNG файлом</b> (для лучшего качества), фото или стикеры, ` +
     `а затем нажми <b>Опубликовать</b>.`
   );
 }

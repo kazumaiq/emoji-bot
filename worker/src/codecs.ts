@@ -116,14 +116,16 @@ export async function encodeWebpWasm(
 ): Promise<Uint8Array> {
   const mod = await getWebpEncoder();
   const lossless = options.lossless ? 1 : 0;
-  const quality = options.quality ?? (lossless ? 100 : 90);
+  // In libwebp lossless mode, quality/method trade CPU time for file size only (pixels stay 100% bit-exact).
+  const quality = options.quality ?? (lossless ? 60 : 92);
+  const method = lossless ? 2 : 4;
   const res = mod.encode(image.data, image.width, image.height, {
     quality,
     target_size: 0,
     target_PSNR: 0,
-    method: lossless ? 4 : 4,
+    method,
     sns_strength: 50,
-    filter_strength: 60,
+    filter_strength: lossless ? 60 : 35,
     filter_sharpness: 0,
     filter_type: 1,
     partitions: 0,
@@ -144,7 +146,7 @@ export async function encodeWebpWasm(
     low_memory: 0,
     near_lossless: 100,
     use_delta_palette: 0,
-    use_sharp_yuv: 0,
+    use_sharp_yuv: lossless ? 0 : 1,
   });
   if (!res) {
     throw new Error("Failed to encode WebP image");

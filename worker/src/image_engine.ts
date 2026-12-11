@@ -206,17 +206,40 @@ export async function decodeImage(
   };
 }
 
-function lanczos3(x: number): number {
-  if (x === 0) return 1;
-  const ax = Math.abs(x);
-  if (ax >= 3) return 0;
-  const px = Math.PI * ax;
-  return (Math.sin(px) / px) * (Math.sin(px / 3) / (px / 3));
+// Exact sRGB <-> Linear-Light lookup tables (8 KB, zero Math.pow in pixel loops)
+const SRGB_TO_LIN = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const s = i / 255;
+  SRGB_TO_LIN[i] = s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
 }
 
-/** High-precision premultiplied-alpha separable Lanczos-3 image resizer.
+const LIN_LUT_MAX = 8191;
+const LIN_TO_SRGB = new Uint8Array(LIN_LUT_MAX + 1);
+for (let i = 0; i <= LIN_LUT_MAX; i++) {
+  const l = i / LIN_LUT_MAX;
+  const s = l <= 0.0031308 ? 12.92 * l : 1.055 * Math.pow(l, 1 / 2.4) - 0.055;
+  LIN_TO_SRGB[i] = Math.max(0, Math.min(255, Math.round(s * 255)));
+}
+
+function linearToSrgbByte(lin: number): number {
+  if (lin <= 0) return 0;
+  if (lin >= 1) return 255;
+  return LIN_TO_SRGB[Math.round(lin * LIN_LUT_MAX)];
+}
+
+/** Lanczos-2 kernel: crisp detail with less than half the edge ringing of Lanczos-3. */
+function lanczos2(x: number): number {
+  if (x === 0) return 1;
+  const ax = Math.abs(x);
+  if (ax >= 2) return 0;
+  const px = Math.PI * ax;
+  return (Math.sin(px) / px) * (Math.sin(px / 2) / (px / 2));
+}
+
+/** High-precision Linear-Light premultiplied-alpha separable Lanczos-2 image resizer.
  *
- * Premultiplying RGB by Alpha prevents dark edge fringes when downscaling transparent PNGs.
+ * - Filtering in linear light prevents thin bright highlights & chrome text from darkening when downscaled.
+ * - Premultiplied alpha with strict [0, alpha] clamping eliminates dark transparent halos & edge speckles.
  */
 export function resizeRgba(src: RgbaImage, dstW: number, dstH: number): RgbaImage {
   const srcW = src.width;
@@ -225,10 +248,10 @@ export function resizeRgba(src: RgbaImage, dstW: number, dstH: number): RgbaImag
     return { width: dstW, height: dstH, data: new Uint8ClampedArray(src.data) };
   }
 
-  // Horizontal pass -> Float32 premultiplied RGBA intermediate (dstW x srcH)
+  // Horizontal pass -> Float32 linear premultiplied RGBA intermediate (dstW x srcH), range [0, 1]
   const tmp = new Float32Array(dstW * srcH * 4);
   const scaleX = srcW / dstW;
-  const supportX = scaleX > 1 ? 3 * scaleX : 3;
+  const supportX = scaleX > 1 ? 2 * scaleX : 2;
   const invScaleX = scaleX > 1 ? 1 / scaleX : 1;
 
   // Precompute horizontal filter kernels once
@@ -247,7 +270,7 @@ export function resizeRgba(src: RgbaImage, dstW: number, dstH: number): RgbaImag
     let sum = 0;
     const base = x * maxTapsX;
     for (let i = 0; i < len; i++) {
-      const w = lanczos3((left + i - center) * invScaleX);
+      const w = lanczos2((left + i - center) * invScaleX);
       hWeights[base + i] = w;
       sum += w;
     }
@@ -258,6 +281,7 @@ export function resizeRgba(src: RgbaImage, dstW: number, dstH: number): RgbaImag
   }
 
   const sData = src.data;
+  const inv255 = 1 / 255;
   for (let y = 0; y < srcH; y++) {
     const sRow = y * srcW * 4;
     const tRow = y * dstW * 4;
@@ -272,25 +296,27 @@ export function resizeRgba(src: RgbaImage, dstW: number, dstH: number): RgbaImag
       for (let i = 0; i < len; i++) {
         const w = hWeights[base + i];
         const si = sRow + (start + i) * 4;
-        const alpha = sData[si + 3] / 255;
+        const alpha = sData[si + 3] * inv255;
+        if (alpha === 0) continue;
         const wa = w * alpha;
-        r += sData[si] * wa;
-        g += sData[si + 1] * wa;
-        b += sData[si + 2] * wa;
-        a += sData[si + 3] * w;
+        r += SRGB_TO_LIN[sData[si]] * wa;
+        g += SRGB_TO_LIN[sData[si + 1]] * wa;
+        b += SRGB_TO_LIN[sData[si + 2]] * wa;
+        a += wa;
       }
+      const ca = a < 0 ? 0 : a > 1 ? 1 : a;
       const ti = tRow + x * 4;
-      tmp[ti] = r;
-      tmp[ti + 1] = g;
-      tmp[ti + 2] = b;
-      tmp[ti + 3] = a;
+      tmp[ti] = r < 0 ? 0 : r > ca ? ca : r;
+      tmp[ti + 1] = g < 0 ? 0 : g > ca ? ca : g;
+      tmp[ti + 2] = b < 0 ? 0 : b > ca ? ca : b;
+      tmp[ti + 3] = ca;
     }
   }
 
-  // Vertical pass -> final Uint8ClampedArray (dstW x dstH)
+  // Vertical pass -> final sRGB Uint8ClampedArray (dstW x dstH)
   const out = new Uint8ClampedArray(dstW * dstH * 4);
   const scaleY = srcH / dstH;
-  const supportY = scaleY > 1 ? 3 * scaleY : 3;
+  const supportY = scaleY > 1 ? 2 * scaleY : 2;
   const invScaleY = scaleY > 1 ? 1 / scaleY : 1;
 
   for (let y = 0; y < dstH; y++) {
@@ -301,7 +327,7 @@ export function resizeRgba(src: RgbaImage, dstW: number, dstH: number): RgbaImag
     const weights = new Float32Array(len);
     let sum = 0;
     for (let i = 0; i < len; i++) {
-      const w = lanczos3((top + i - center) * invScaleY);
+      const w = lanczos2((top + i - center) * invScaleY);
       weights[i] = w;
       sum += w;
     }
@@ -325,13 +351,13 @@ export function resizeRgba(src: RgbaImage, dstW: number, dstH: number): RgbaImag
         a += tmp[ti + 3] * w;
       }
       const di = dRow + x * 4;
-      const clampedA = a < 0 ? 0 : a > 255 ? 255 : a;
-      if (clampedA > 0.5) {
-        const invAlpha = 255 / clampedA;
-        out[di] = Math.round(Math.max(0, Math.min(255, r * invAlpha)));
-        out[di + 1] = Math.round(Math.max(0, Math.min(255, g * invAlpha)));
-        out[di + 2] = Math.round(Math.max(0, Math.min(255, b * invAlpha)));
-        out[di + 3] = Math.round(clampedA);
+      const ca = a < 0 ? 0 : a > 1 ? 1 : a;
+      if (ca > 0.00196) {
+        const invAlpha = 1 / ca;
+        out[di] = linearToSrgbByte(r * invAlpha);
+        out[di + 1] = linearToSrgbByte(g * invAlpha);
+        out[di + 2] = linearToSrgbByte(b * invAlpha);
+        out[di + 3] = Math.round(ca * 255);
       } else {
         out[di] = 0;
         out[di + 1] = 0;
@@ -353,6 +379,33 @@ export function cropRgba(src: RgbaImage, x0: number, y0: number, w: number, h: n
     out.set(src.data.subarray(srcStart, srcStart + w * 4), y * w * 4);
   }
   return { width: w, height: h, data: out };
+}
+
+/** Trim fully empty transparent margins so artwork uses 100% of the target emoji/sticker/puzzle canvas. */
+export function trimTransparentBorders(image: RgbaImage, alphaThreshold = 2): RgbaImage {
+  const { width, height, data } = image;
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      if (data[(row + x) * 4 + 3] > alphaThreshold) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return image;
+  if (minX === 0 && minY === 0 && maxX === width - 1 && maxY === height - 1) {
+    return image;
+  }
+  return cropRgba(image, minX, minY, maxX - minX + 1, maxY - minY + 1);
 }
 
 export function fitCoverRgba(src: RgbaImage, dstW: number, dstH: number): RgbaImage {
@@ -499,48 +552,88 @@ export function smearTransparentEdges(image: RgbaImage, passes = 4): RgbaImage {
   return { width, height, data: out };
 }
 
-/** Subtle RGB-only unsharp mask preserving alpha edges cleanly. */
-export function applyCrispSharpen(image: RgbaImage, amount = 0.45, threshold = 2): RgbaImage {
+const SHARPEN_KERNEL = [1, 2, 1, 2, 4, 2, 1, 2, 1];
+
+/** Alpha-aware, border-safe RGB unsharp mask: sharpens fine interior detail without transparent-edge halos. */
+export function applyCrispSharpen(image: RgbaImage, amount = 0.38, threshold = 3): RgbaImage {
   const { width, height, data } = image;
-  if (width < 3 || height < 3) {
+  if (width < 2 || height < 2) {
     return { width, height, data: new Uint8ClampedArray(data) };
   }
   const out = new Uint8ClampedArray(data);
 
-  for (let y = 1; y < height - 1; y++) {
-    for (let x = 1; x < width - 1; x++) {
+  for (let y = 0; y < height; y++) {
+    const y0 = y > 0 ? y - 1 : 0;
+    const y2 = y + 1 < height ? y + 1 : height - 1;
+    const ys = [y0, y, y2];
+    for (let x = 0; x < width; x++) {
       const idx = (y * width + x) * 4;
-      if (data[idx + 3] === 0) continue;
-      for (let c = 0; c < 3; c++) {
-        const center = data[idx + c];
-        const blur =
-          (data[((y - 1) * width + x - 1) * 4 + c] +
-            2 * data[((y - 1) * width + x) * 4 + c] +
-            data[((y - 1) * width + x + 1) * 4 + c] +
-            2 * data[(y * width + x - 1) * 4 + c] +
-            4 * center +
-            2 * data[(y * width + x + 1) * 4 + c] +
-            data[((y + 1) * width + x - 1) * 4 + c] +
-            2 * data[((y + 1) * width + x) * 4 + c] +
-            data[((y + 1) * width + x + 1) * 4 + c]) /
-          16;
-        const diff = center - blur;
-        if (Math.abs(diff) >= threshold) {
-          out[idx + c] = Math.max(0, Math.min(255, Math.round(center + diff * amount)));
+      const centerAlpha = data[idx + 3];
+      if (centerAlpha === 0) continue;
+
+      const x0 = x > 0 ? x - 1 : 0;
+      const x2 = x + 1 < width ? x + 1 : width - 1;
+      const xs = [x0, x, x2];
+
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
+      let wSum = 0;
+      let minAlpha = centerAlpha;
+
+      let k = 0;
+      for (let ky = 0; ky < 3; ky++) {
+        const rowOff = ys[ky] * width;
+        for (let kx = 0; kx < 3; kx++) {
+          const ni = (rowOff + xs[kx]) * 4;
+          const na = data[ni + 3];
+          if (na < minAlpha) minAlpha = na;
+          const w = SHARPEN_KERNEL[k++] * na;
+          if (w > 0) {
+            rSum += data[ni] * w;
+            gSum += data[ni + 1] * w;
+            bSum += data[ni + 2] * w;
+            wSum += w;
+          }
         }
+      }
+
+      // Attenuate sharpening smoothly on anti-aliased transparent edges so silhouettes stay clean
+      if (wSum <= 0 || minAlpha < 16) continue;
+      const effAmount = amount * (minAlpha / 255) * (centerAlpha / 255);
+      const invW = 1 / wSum;
+
+      const dr = data[idx] - rSum * invW;
+      const dg = data[idx + 1] - gSum * invW;
+      const db = data[idx + 2] - bSum * invW;
+
+      if (Math.abs(dr) >= threshold) {
+        out[idx] = Math.max(0, Math.min(255, Math.round(data[idx] + dr * effAmount)));
+      }
+      if (Math.abs(dg) >= threshold) {
+        out[idx + 1] = Math.max(0, Math.min(255, Math.round(data[idx + 1] + dg * effAmount)));
+      }
+      if (Math.abs(db) >= threshold) {
+        out[idx + 2] = Math.max(0, Math.min(255, Math.round(data[idx + 2] + db * effAmount)));
       }
     }
   }
   return { width, height, data: out };
 }
 
+/** Encode sticker/emoji asset as bit-exact Lossless WebP (VP8L, exact=1) by default.
+ *
+ * Telegram natively stores static stickers & custom emoji as WebP; uploading PNG triggers
+ * Telegram's server-side lossy PNG->WebP conversion (4:2:0 chroma subsampling). Sending
+ * Lossless WebP directly preserves every pixel bit-for-bit with zero compression artifacts.
+ */
 export async function encodeStaticAsset(
   image: RgbaImage,
   options: { stem?: string; maxBytes?: number; preferPng?: boolean; codecs?: ImageCodecs } = {},
 ): Promise<EncodedAsset> {
   const stem = options.stem ?? "asset";
   const maxBytes = options.maxBytes ?? MAX_STATIC_BYTES;
-  const preferPng = options.preferPng ?? true;
+  const preferPng = options.preferPng ?? false;
   const codecs = options.codecs ?? defaultCodecs;
 
   if (preferPng) {
@@ -556,8 +649,8 @@ export async function encodeStaticAsset(
     }
   }
 
-  // Fallback 1: lossless WebP
-  const losslessWebp = await codecs.encodeWebp(image, { lossless: true, quality: 100 });
+  // Primary: Bit-exact Lossless WebP (VP8L + exact=1 preserves smeared RGB under alpha=0)
+  const losslessWebp = await codecs.encodeWebp(image, { lossless: true, quality: 60 });
   if (losslessWebp.byteLength <= maxBytes) {
     return {
       data: losslessWebp,
@@ -568,7 +661,21 @@ export async function encodeStaticAsset(
     };
   }
 
-  // Fallback 2: descending high-quality WebP
+  // Fallback 1: PNG if it somehow compresses smaller than lossless WebP
+  if (!preferPng) {
+    const pngBytes = await encodePng(image);
+    if (pngBytes.byteLength <= maxBytes) {
+      return {
+        data: pngBytes,
+        filename: `${stem}.png`,
+        width: image.width,
+        height: image.height,
+        mimeExt: "png",
+      };
+    }
+  }
+
+  // Fallback 2: descending high-quality sharp-YUV WebP
   let best = losslessWebp;
   for (const quality of [96, 92, 88, 82, 75]) {
     best = await codecs.encodeWebp(image, { lossless: false, quality });
@@ -586,13 +693,21 @@ export async function encodeStaticAsset(
 /** Convert any image into a strict 100x100 Telegram Premium Custom Emoji. */
 export async function makeCustomEmoji(
   rawBytes: Uint8Array,
-  options: { fitMode?: FitMode; sharpen?: boolean; padding?: number; stem?: string; codecs?: ImageCodecs } = {},
+  options: {
+    fitMode?: FitMode;
+    sharpen?: boolean;
+    padding?: number;
+    trim?: boolean;
+    stem?: string;
+    codecs?: ImageCodecs;
+  } = {},
 ): Promise<EncodedAsset> {
   const fitMode = options.fitMode ?? "fit";
   const sharpen = options.sharpen ?? true;
   const pad = Math.max(0, Math.min(16, options.padding ?? 0));
   const inner = CUSTOM_EMOJI_SIZE - 2 * pad;
-  const { image } = await decodeImage(rawBytes, options.codecs);
+  const { image: decoded } = await decodeImage(rawBytes, options.codecs);
+  const image = options.trim === false ? decoded : trimTransparentBorders(decoded, 2);
 
   let resized: RgbaImage;
   if (fitMode === "cover") {
@@ -605,7 +720,7 @@ export async function makeCustomEmoji(
   }
 
   if (sharpen) {
-    resized = applyCrispSharpen(resized, 0.48, 2);
+    resized = applyCrispSharpen(resized, 0.38, 3);
   }
 
   const canvas: RgbaImage = {
@@ -620,7 +735,7 @@ export async function makeCustomEmoji(
 
   return encodeStaticAsset(smeared, {
     stem: options.stem ?? "emoji",
-    preferPng: true,
+    preferPng: false,
     codecs: options.codecs,
   });
 }
@@ -828,6 +943,7 @@ export async function makeSticker(
     roundedCorners?: boolean;
     shadow?: boolean;
     squareFit?: boolean;
+    trim?: boolean;
     stem?: string;
     codecs?: ImageCodecs;
   } = {},
@@ -837,35 +953,58 @@ export async function makeSticker(
   const shadow = options.shadow ?? false;
   const squareFit = options.squareFit ?? false;
 
-  let { image } = await decodeImage(rawBytes, options.codecs);
+  const { image: decoded } = await decodeImage(rawBytes, options.codecs);
+  let image = options.trim === false ? decoded : trimTransparentBorders(decoded, 2);
 
-  // Scale down huge inputs before outline/shadow so stroke width stays consistent and CPU stays low
-  const preMax = outlinePx > 0 || shadow ? 512 : 1024;
-  if (Math.max(image.width, image.height) > preMax) {
-    const s = preMax / Math.max(image.width, image.height);
-    image = resizeRgba(image, Math.max(1, Math.round(image.width * s)), Math.max(1, Math.round(image.height * s)));
-  }
-
-  if (rounded) {
-    image = applyRoundedCorners(image, 0.12);
-  }
-
+  let resized: RgbaImage;
   if (outlinePx > 0 || shadow) {
+    // Resize once into the inner box so the outline/shadow sits cleanly at native 512px scale
+    const innerMax = Math.max(64, STICKER_MAX_SIDE - 2 * outlinePx - (shadow ? 18 : 0));
+    const curMax = Math.max(image.width, image.height);
+    if (curMax !== innerMax) {
+      const s = innerMax / curMax;
+      image = resizeRgba(
+        image,
+        Math.max(1, Math.round(image.width * s)),
+        Math.max(1, Math.round(image.height * s)),
+      );
+    }
+    if (rounded) {
+      image = applyRoundedCorners(image, 0.12);
+    }
     image = addStickerOutlineAndShadow(image, outlinePx, shadow);
-  }
-
-  let newW: number;
-  let newH: number;
-  if (image.width >= image.height) {
-    newW = STICKER_MAX_SIDE;
-    newH = Math.max(1, Math.min(STICKER_MAX_SIDE, Math.round(image.height * (STICKER_MAX_SIDE / image.width))));
+    const afterMax = Math.max(image.width, image.height);
+    if (afterMax === STICKER_MAX_SIDE) {
+      resized = image;
+    } else {
+      const newW =
+        image.width >= image.height
+          ? STICKER_MAX_SIDE
+          : Math.max(1, Math.min(STICKER_MAX_SIDE, Math.round(image.width * (STICKER_MAX_SIDE / image.height))));
+      const newH =
+        image.height > image.width
+          ? STICKER_MAX_SIDE
+          : Math.max(1, Math.min(STICKER_MAX_SIDE, Math.round(image.height * (STICKER_MAX_SIDE / image.width))));
+      resized = resizeRgba(image, newW, newH);
+    }
   } else {
-    newH = STICKER_MAX_SIDE;
-    newW = Math.max(1, Math.min(STICKER_MAX_SIDE, Math.round(image.width * (STICKER_MAX_SIDE / image.height))));
+    // Single direct linear-light resize straight to 512px (zero double-resampling softness)
+    let newW: number;
+    let newH: number;
+    if (image.width >= image.height) {
+      newW = STICKER_MAX_SIDE;
+      newH = Math.max(1, Math.min(STICKER_MAX_SIDE, Math.round(image.height * (STICKER_MAX_SIDE / image.width))));
+    } else {
+      newH = STICKER_MAX_SIDE;
+      newW = Math.max(1, Math.min(STICKER_MAX_SIDE, Math.round(image.width * (STICKER_MAX_SIDE / image.height))));
+    }
+    resized = resizeRgba(image, newW, newH);
+    if (rounded) {
+      resized = applyRoundedCorners(resized, 0.12);
+    }
   }
 
-  let resized = resizeRgba(image, newW, newH);
-  if (squareFit && (newW !== STICKER_MAX_SIDE || newH !== STICKER_MAX_SIDE)) {
+  if (squareFit && (resized.width !== STICKER_MAX_SIDE || resized.height !== STICKER_MAX_SIDE)) {
     const canvas: RgbaImage = {
       width: STICKER_MAX_SIDE,
       height: STICKER_MAX_SIDE,
@@ -874,8 +1013,8 @@ export async function makeSticker(
     pasteOver(
       canvas,
       resized,
-      Math.floor((STICKER_MAX_SIDE - newW) / 2),
-      Math.floor((STICKER_MAX_SIDE - newH) / 2),
+      Math.floor((STICKER_MAX_SIDE - resized.width) / 2),
+      Math.floor((STICKER_MAX_SIDE - resized.height) / 2),
     );
     resized = canvas;
   }
@@ -883,7 +1022,7 @@ export async function makeSticker(
   const smeared = smearTransparentEdges(resized, 3);
   return encodeStaticAsset(smeared, {
     stem: options.stem ?? "sticker",
-    preferPng: true,
+    preferPng: false,
     codecs: options.codecs,
   });
 }
@@ -891,6 +1030,13 @@ export async function makeSticker(
 export function recommendGrid(width: number, height: number): [number, number] {
   const ratio = width / Math.max(1, height);
   const candidates: [number, number][] = [
+    [3, 1],
+    [4, 1],
+    [5, 1],
+    [3, 2],
+    [2, 3],
+    [4, 2],
+    [2, 4],
     [3, 3],
     [4, 4],
     [3, 4],
@@ -968,7 +1114,7 @@ export async function preparePuzzleCanvas(
   rawBytes: Uint8Array,
   cols: number,
   rows: number,
-  options: { fitMode?: FitMode; seamMode?: SeamMode; sharpen?: boolean; codecs?: ImageCodecs } = {},
+  options: { fitMode?: FitMode; seamMode?: SeamMode; sharpen?: boolean; trim?: boolean; codecs?: ImageCodecs } = {},
 ): Promise<RgbaImage> {
   if (cols < 1 || rows < 1 || cols * rows > MAX_PUZZLE_TILES) {
     throw new Error(`Invalid puzzle grid: ${cols}x${rows}`);
@@ -977,7 +1123,8 @@ export async function preparePuzzleCanvas(
   const seamMode = options.seamMode ?? "seamless";
   const sharpen = options.sharpen ?? true;
 
-  const { image } = await decodeImage(rawBytes, options.codecs);
+  const { image: decoded } = await decodeImage(rawBytes, options.codecs);
+  const image = options.trim === false ? decoded : trimTransparentBorders(decoded, 2);
   const pad = seamMode === "seamless" ? 0 : 3;
   const inner = CUSTOM_EMOJI_SIZE - 2 * pad;
   const canvasW = cols * inner;
@@ -1000,7 +1147,7 @@ export async function preparePuzzleCanvas(
   }
 
   if (sharpen) {
-    mosaic = applyCrispSharpen(mosaic, 0.45, 2);
+    mosaic = applyCrispSharpen(mosaic, 0.38, 3);
   }
   return mosaic;
 }
@@ -1037,19 +1184,18 @@ export async function slicePuzzleTile(
 
   tile = smearTransparentEdges(tile, 4);
   const stem = `tile_${String(tileIndex + 1).padStart(3, "0")}`;
-  return encodeStaticAsset(tile, { stem, preferPng: true, codecs });
+  return encodeStaticAsset(tile, { stem, preferPng: false, codecs });
 }
 
-/** Render a crisp dark-checkerboard visual preview of the puzzle grid cut lines (PNG). */
-export async function renderPuzzlePreview(
-  rawBytes: Uint8Array,
+/** Render a crisp dark-checkerboard visual preview of the puzzle grid cut lines from an RGBA image (PNG). */
+export async function renderPuzzlePreviewFromRgba(
+  image: RgbaImage,
   cols: number,
   rows: number,
-  options: { fitMode?: FitMode; maxPreviewDim?: number; codecs?: ImageCodecs } = {},
+  options: { fitMode?: FitMode; maxPreviewDim?: number } = {},
 ): Promise<Uint8Array> {
   const fitMode = options.fitMode ?? "fit";
   const maxDim = options.maxPreviewDim ?? 540;
-  const { image } = await decodeImage(rawBytes, options.codecs);
 
   const cell = Math.max(40, Math.min(120, Math.floor(maxDim / Math.max(cols, rows))));
   const canvasW = cols * cell;
@@ -1126,4 +1272,16 @@ export async function renderPuzzlePreview(
   }
 
   return encodePng(bg);
+}
+
+/** Render a crisp dark-checkerboard visual preview of the puzzle grid cut lines (PNG). */
+export async function renderPuzzlePreview(
+  rawBytes: Uint8Array,
+  cols: number,
+  rows: number,
+  options: { fitMode?: FitMode; maxPreviewDim?: number; trim?: boolean; codecs?: ImageCodecs } = {},
+): Promise<Uint8Array> {
+  const { image: decoded } = await decodeImage(rawBytes, options.codecs);
+  const image = options.trim === false ? decoded : trimTransparentBorders(decoded, 2);
+  return renderPuzzlePreviewFromRgba(image, cols, rows, options);
 }
