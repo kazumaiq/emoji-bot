@@ -14,7 +14,7 @@ import {
   renderPuzzlePreviewFromRgba,
   trimTransparentBorders,
 } from "./image_engine.ts";
-import { MAX_EMOJI_PACK_ITEMS, MAX_STICKER_PACK_ITEMS } from "./jobs.ts";
+import { buildStatus, MAX_EMOJI_PACK_ITEMS, MAX_STICKER_PACK_ITEMS } from "./jobs.ts";
 import {
   adminBroadcastConfirmKb,
   adminHomeKb,
@@ -166,6 +166,7 @@ export const BOT_COMMANDS = [
   { command: "banner", description: "Текстовый эмодзи-баннер" },
   { command: "emoji", description: "Создать премиум эмодзи-пак" },
   { command: "sticker", description: "Создать стикерпак 512 px" },
+  { command: "status", description: "Статус сборки и проверка очереди" },
   { command: "packs", description: "Мои паки и пазлы" },
   { command: "settings", description: "Эффекты, анимации и качество" },
   { command: "help", description: "О боте и советы по качеству" },
@@ -804,6 +805,24 @@ export class BotEngine {
           [{ text: "Я добавил пак", callback_data: "added:" + shared[1] }],
         ] } : undefined,
       });
+      return;
+    }
+
+    if (cmd === "/status") {
+      const job = this.storage.activeJobForUser(uid);
+      if (job) {
+        await this.scheduleAlarm(Math.max(25, (job.resumeAt ?? 0) - Date.now()));
+        await this.tg.sendMessage({ chatId: uid, text: buildStatus(job) });
+      } else {
+        const last = this.storage.listPacks(uid, { limit: 1 })[0];
+        await this.tg.sendMessage({
+          chatId: uid,
+          text: "Активной сборки нет. Проверь /packs. Если нужного пака там нет, отправь файлы заново.",
+          replyMarkup: last ? { inline_keyboard: [[{
+            text: "Последний пак · " + last.title.slice(0, 32), url: packUrl(last),
+          }]] } : undefined,
+        });
+      }
       return;
     }
 

@@ -537,7 +537,16 @@ export class TelegramClient {
     userId: number;
     name: string;
     sticker: InputSticker;
+    attachments?: Record<string, BinaryUpload>;
   }): Promise<boolean> {
+    if (params.attachments) {
+      return this.callMultipart<boolean>("addStickerToSet", {
+        ...params.attachments,
+        user_id: String(params.userId),
+        name: params.name,
+        sticker: JSON.stringify(params.sticker),
+      }, 0);
+    }
     return this.call<boolean>("addStickerToSet", {
       user_id: params.userId,
       name: params.name,

@@ -804,16 +804,20 @@ export class BotStorage {
   }
 
   hasActiveJobForUser(userId: number): boolean {
+    return this.activeJobForUser(userId) !== null;
+  }
+
+  activeJobForUser(userId: number): BuildJob | null {
     const rows = this.sql.exec("SELECT job_json FROM jobs").toArray();
     for (const r of rows) {
       try {
         const j = JSON.parse(String(r.job_json)) as BuildJob;
-        if (j.userId === userId && j.kind !== "broadcast") return true;
+        if (j.userId === userId && j.kind !== "broadcast") return j;
       } catch {
         // ignore
       }
     }
-    return false;
+    return null;
   }
 
   getActiveBroadcastJob(): BuildJob | null {

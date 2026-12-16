@@ -41,10 +41,11 @@ function setup(count = 3) {
     deleteStickerFromSet(id) { assert.equal(stickers.pop().file_id, id); },
     addStickerToSet({ sticker }) { stickers.push(item(sticker.sticker)); },
   };
+  const alarms = [];
   const engine = new BotEngine(tg, storage, {
     sendScreen() { return { message_id: 55 }; },
     editOrSendScreen() { return { message_id: 55 }; },
-  }, "Test", async () => {});
+  }, "Test", async delay => { alarms.push(delay); });
   let n = 0;
   const msg = (body, id = 42) => engine.handleUpdate({ update_id: ++n,
     message: { from: { id }, chat: { id, type: "private" }, message_id: n, ...body } });
@@ -54,7 +55,7 @@ function setup(count = 3) {
   const button = () => messages.at(-1).replyMarkup.inline_keyboard[0][0].callback_data;
   const file = i => msg({ document: { file_id: "new" + i, file_name: i + "_Love.webm" } });
   const flush = () => engine.flushDueAlbums(Date.now() + 10000);
-  return { storage, tg, click, file, button, flush, stickers, msg, messages, pack, db };
+  return { storage, tg, click, file, button, flush, stickers, msg, messages, pack, db, alarms };
 }
 
 test("only the owner can start replacement, adding a file revokes confirmation", async () => {
@@ -313,16 +314,21 @@ test("429 at file 11 waits for retry_after across alarm wakes and keeps ten uplo
   t.db.close();
 });
 
-test("ZIP uses a single multipart request and retries a throttled publish", async () => {
+test("20-file ZIP recovers from two 299s limits, shrinks publish and appends in order", async ctx => {
+  ctx.mock.timers.enable({ apis: ["Date"], now: 1800000000000 });
   const t = setup(0);
   const archive = zipSync(Object.fromEntries(Array.from({length: 20}, (_, i) => [i + ".tgs", tgs({ op: 80 + i })])));
   t.tg.downloadFile = () => archive;
   const client = new TelegramClient("test");
   t.tg.createNewStickerSet = client.createNewStickerSet.bind(client);
-  const requests = [];
+  t.tg.addStickerToSet = client.addStickerToSet.bind(client);
+  const requests = [], accepted = [], notices = [];
+  t.tg.editMessageText = msg => notices.push(msg.text);
   client.callMultipart = (method, fields) => {
-    requests.push({method, fields});
-    if (requests.length === 1) throw new TelegramApiError(method, 429, "retry after 198");
+    const items = fields.stickers ? JSON.parse(fields.stickers) : [JSON.parse(fields.sticker)];
+    requests.push({method, fields, items});
+    if (requests.length <= 2) throw new TelegramApiError(method, 429, "retry after 299");
+    for (const item of items) accepted.push(fields[item.sticker.slice(9)].bytes);
     return true;
   };
   await t.msg({document: { file_id: "archive", file_name: "Pack.zip" }});
@@ -330,23 +336,47 @@ test("ZIP uses a single multipart request and retries a throttled publish", asyn
   await t.click(t.button());
   for (let i = 0; i < 10 && !requests.length; i++) await processNextJobStep(t.tg, t.storage);
   assert.equal(requests.length, 1);
-  const job = t.storage.getNextJob();
-  assert.equal(job.phase, "publish");
-  assert.ok(job.resumeAt > Date.now() + 197000);
-  job.resumeAt = 0;
-  t.storage.saveJob(job);
+  assert.match(notices.at(-1), /№1/);
+  ctx.mock.timers.tick(120000);
+  await t.msg({ text: "/status" });
+  assert.equal(t.alarms.at(-1), 180000);
+  assert.match(t.messages.at(-1).text, /через 180 с/);
+  assert.equal(await processNextJobStep(t.tg, t.storage), 180000);
+  ctx.mock.timers.tick(180000);
   await processNextJobStep(t.tg, t.storage);
-  assert.equal(t.storage.getNextJob().phase, "finalize");
-  assert.equal(requests.length, 2);
-  const {method, fields} = requests[1];
-  assert.equal(method, "createNewStickerSet");
-  const items = JSON.parse(fields.stickers);
-  assert.equal(items.length, 20);
-  for (const [i, item] of items.entries()) {
-    assert.equal(item.sticker, "attach://tgs_" + i);
-    assert.equal(item.format, "animated");
-    assert.equal(Buffer.compare(fields["tgs_" + i].bytes, tgs({ op: 80 + i })), 0);
+  assert.match(notices.at(-1), /№2/);
+  assert.deepEqual(requests.map(r => r.items.length), [20, 5]);
+  ctx.mock.timers.tick(300000);
+  await t.msg({ text: "/status" });
+  assert.equal(t.alarms.at(-1), 25);
+  await processNextJobStep(t.tg, t.storage);
+  assert.equal(t.storage.getNextJob().appendIndex, 1);
+  assert.equal(requests[2].items.length, 1);
+  for (let i = 1; i < 20; i++) {
+    const delay = await processNextJobStep(t.tg, t.storage);
+    if (i < 19) assert.equal(delay, 2500);
+    ctx.mock.timers.tick(delay);
   }
+  assert.equal(t.storage.getNextJob().phase, "finalize");
+  assert.equal(accepted.length, 20);
+  for (const [i, bytes] of accepted.entries()) {
+    assert.equal(Buffer.compare(bytes, tgs({ op: 80 + i })), 0);
+  }
+  for (const r of requests.slice(3)) {
+    assert.equal(r.method, "addStickerToSet");
+    assert.equal(r.fields.name, requests[2].fields.name);
+    assert.equal(Object.keys(r.fields).filter(k => k.startsWith("tgs_")).length, 1);
+  }
+  t.db.close();
+});
+
+test("status does not expose a different user's pack", async () => {
+  const t = setup();
+  await t.msg({ text: "/status" }, 123);
+  assert.match(t.messages.at(-1).text, /Активной сборки нет/);
+  assert.equal(t.messages.at(-1).replyMarkup, undefined);
+  await t.msg({ text: "/status" });
+  assert.match(t.messages.at(-1).replyMarkup.inline_keyboard[0][0].url, /frost_by_test_bot/);
   t.db.close();
 });
 

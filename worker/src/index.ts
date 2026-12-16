@@ -159,7 +159,7 @@ export class EmojiBotContainer extends DurableObject<Env> {
     return {
       fullUrl,
       secret,
-      sig: `${fullUrl}|${secret ? "1" : "0"}|v4`,
+      sig: `${fullUrl}|${secret ? "1" : "0"}|v5`,
     };
   }
 
@@ -297,6 +297,11 @@ export class EmojiBotContainer extends DurableObject<Env> {
         }
       }
 
+      // A deployment or exhausted alarm retries can leave a persisted job without a timer.
+      if (await this.ctx.storage.getAlarm() === null) {
+        const job = storage.getNextJob();
+        if (job) await this.ctx.storage.setAlarm(Math.max(Date.now() + 25, job.resumeAt ?? 0));
+      }
       await engine.handleUpdate(update);
       return Response.json({ ok: true });
     }

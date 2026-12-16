@@ -62,6 +62,24 @@ export function generatePackShortName(prefix: string, botUsername: string): stri
   return `${body.slice(0, maxBody)}${suffix}`;
 }
 
+export function buildStatus(job: BuildJob): string {
+  const total = job.totalItems;
+  const stage = {
+    prepare: "Подготовка файлов",
+    upload: `Подготовлено файлов: ${job.processedCount}/${total}`,
+    publish: `Подготовлено файлов: ${total}/${total}. Создание пака`,
+    append: job.replaceIds
+      ? `Замена: ${job.appendIndex}/${Math.max(job.replaceIds.length, total)}`
+      : `Добавлено в пак: ${job.appendIndex}/${total}`,
+    finalize: "Проверка готового пака",
+  }[job.phase];
+  const left = Math.ceil(((job.resumeAt ?? 0) - Date.now()) / 1000);
+  if (left <= 0) return stage;
+  if (!job.retries || job.pacing) return stage + ". Сборка продолжается.";
+  const at = new Date(job.resumeAt!).toISOString().slice(11, 19);
+  return `${stage}. Пауза Telegram №${job.retries}. Повторю автоматически через ${left} с (в ${at} UTC). Статус — /status. Повторно отправлять файлы не нужно.`;
+}
+
 async function updateProgress(
   tg: TelegramClient,
   job: BuildJob,
@@ -124,7 +142,10 @@ export async function processNextJobStep(
   // Other uploads and incoming albums can wake the shared alarm early.
   const wait = (job.resumeAt ?? 0) - Date.now();
   if (wait > 0) return wait;
+  const resuming = job.resumeAt && job.retries && !job.pacing;
+  delete job.pacing;
   delete job.resumeAt;
+  if (resuming) await updateProgress(tg, job, `Возобновляю сборку после паузы №${job.retries}. ${buildStatus(job)}`);
 
   try {
     if (job.kind === "puzzle") {
@@ -145,9 +166,8 @@ export async function processNextJobStep(
         job.resumeAt = Date.now() + seconds * 1000;
         job.retries++;
         storage.saveJob(job);
-        const stage = job.phase === "append" ? `Обработано позиций: ${job.appendIndex}` :
-          `Подготовлено: ${job.processedCount}/${job.totalItems}`;
-        const label = `Telegram ограничил частоту запросов. ${stage}. Продолжу автоматически через ${seconds} с. Повторно отправлять файлы не нужно.`;
+        console.warn("Telegram 429", { phase: job.phase, method: err.method, seconds, retries: job.retries });
+        const label = buildStatus(job);
         if (job.progressMessageId) await updateProgress(tg, job, label);
         else {
           try { await tg.sendMessage({ chatId: job.chatId, text: label }); }
@@ -363,10 +383,18 @@ async function stepPuzzleJob(
   });
 }
 
-async function zipAttachments(tg: TelegramClient, job: BuildJob) {
-  if (!job.uploadedFileIds.some(id => id.startsWith("attach://"))) return undefined;
+// Older queued ZIP jobs may already be waiting after a full multipart rejection.
+// Reduce the next create request and add the remaining entries to that same set.
+function initialCount(job: BuildJob): number {
+  if (!job.retries || !job.uploadedFileIds.some(id => id.startsWith("attach://"))) return MAX_INITIAL_STICKERS;
+  return job.retries === 1 ? 5 : 1;
+}
+
+async function zipAttachments(tg: TelegramClient, job: BuildJob, start: number, end: number) {
+  if (!job.uploadedFileIds.slice(start, end).some(id => id.startsWith("attach://"))) return undefined;
   const attachments: Record<string, BinaryUpload> = {};
-  for (const [i, id] of job.uploadedFileIds.entries()) {
+  for (let i = start; i < end; i++) {
+    const id = job.uploadedFileIds[i];
     if (!id.startsWith("attach://")) continue;
     const item = source(job.queueFileIds![i]);
     const entry = (await zipEntries(tg, item.id))[item.zipIndex!];
@@ -459,6 +487,28 @@ async function replaceBatch(tg: TelegramClient, storage: BotStorage, job: BuildJ
   storage.saveJob(job);
 }
 
+async function appendPackItems(tg: TelegramClient, storage: BotStorage, job: BuildJob) {
+  const paced = job.uploadedFileIds[job.appendIndex]?.startsWith("attach://");
+  const end = Math.min(job.uploadedFileIds.length, job.appendIndex + (paced ? 1 : APPEND_BATCH));
+  for (let i = job.appendIndex; i < end; i++) {
+    await tg.addStickerToSet({
+      userId: job.userId, name: job.shortName!, sticker: packInput(job, i),
+      attachments: await zipAttachments(tg, job, i, i + 1),
+    });
+    job.appendIndex = i + 1;
+    storage.saveJob(job);
+  }
+  if (end === job.uploadedFileIds.length) job.phase = "finalize";
+  else if (paced) {
+    job.pacing = true;
+    job.resumeAt = Date.now() + 2500;
+  }
+  storage.saveJob(job);
+  if (paced && (end % 3 === 0 || job.phase === "finalize")) {
+    await updateProgress(tg, job, "Добавляю в пак", end, job.totalItems);
+  }
+}
+
 async function stepEmojiJob(
   tg: TelegramClient,
   storage: BotStorage,
@@ -518,11 +568,11 @@ async function stepEmojiJob(
       const shortName = generatePackShortName("emj", me.username);
       const title = (job.customTitle || `Эмодзи by @${me.username}`).slice(0, 64);
       const firstBatch: InputSticker[] = job.uploadedFileIds
-        .slice(0, MAX_INITIAL_STICKERS)
+        .slice(0, initialCount(job))
         .map((_, i) => packInput(job, i));
 
       await tg.createNewStickerSet({
-        attachments: await zipAttachments(tg, job),
+        attachments: await zipAttachments(tg, job, 0, firstBatch.length),
         userId: job.userId,
         name: shortName,
         title,
@@ -534,7 +584,7 @@ async function stepEmojiJob(
       job.shortName = shortName;
       job.packTitle = title;
       job.appendIndex = firstBatch.length;
-      job.phase = job.uploadedFileIds.length > MAX_INITIAL_STICKERS ? "append" : "finalize";
+      job.phase = job.uploadedFileIds.length > firstBatch.length ? "append" : "finalize";
     } else {
       job.shortName = job.targetShortName;
       job.packTitle = job.targetTitle ?? "Эмодзи-пак";
@@ -551,20 +601,7 @@ async function stepEmojiJob(
       await replaceBatch(tg, storage, job);
       return;
     }
-    const endIdx = Math.min(job.uploadedFileIds.length, job.appendIndex + APPEND_BATCH);
-    for (let i = job.appendIndex; i < endIdx; i++) {
-      await tg.addStickerToSet({
-        userId: job.userId,
-        name: job.shortName,
-        sticker: packInput(job, i),
-      });
-      job.appendIndex = i + 1;
-      storage.saveJob(job);
-    }
-    if (endIdx >= job.uploadedFileIds.length) {
-      job.phase = "finalize";
-    }
-    storage.saveJob(job);
+    await appendPackItems(tg, storage, job);
     return;
   }
 
@@ -655,11 +692,11 @@ async function stepStickerJob(
       const shortName = generatePackShortName("stk", me.username);
       const title = (job.customTitle || `Стикеры by @${me.username}`).slice(0, 64);
       const firstBatch: InputSticker[] = job.uploadedFileIds
-        .slice(0, MAX_INITIAL_STICKERS)
+        .slice(0, initialCount(job))
         .map((_, i) => packInput(job, i));
 
       await tg.createNewStickerSet({
-        attachments: await zipAttachments(tg, job),
+        attachments: await zipAttachments(tg, job, 0, firstBatch.length),
         userId: job.userId,
         name: shortName,
         title,
@@ -670,7 +707,7 @@ async function stepStickerJob(
       job.shortName = shortName;
       job.packTitle = title;
       job.appendIndex = firstBatch.length;
-      job.phase = job.uploadedFileIds.length > MAX_INITIAL_STICKERS ? "append" : "finalize";
+      job.phase = job.uploadedFileIds.length > firstBatch.length ? "append" : "finalize";
     } else {
       job.shortName = job.targetShortName;
       job.packTitle = job.targetTitle ?? "Стикерпак";
@@ -683,20 +720,7 @@ async function stepStickerJob(
 
   if (job.phase === "append") {
     if (!job.shortName) throw new Error("Missing pack short_name");
-    const endIdx = Math.min(job.uploadedFileIds.length, job.appendIndex + APPEND_BATCH);
-    for (let i = job.appendIndex; i < endIdx; i++) {
-      await tg.addStickerToSet({
-        userId: job.userId,
-        name: job.shortName,
-        sticker: packInput(job, i),
-      });
-      job.appendIndex = i + 1;
-      storage.saveJob(job);
-    }
-    if (endIdx >= job.uploadedFileIds.length) {
-      job.phase = "finalize";
-    }
-    storage.saveJob(job);
+    await appendPackItems(tg, storage, job);
     return;
   }
 
