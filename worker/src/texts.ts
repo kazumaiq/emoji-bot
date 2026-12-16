@@ -72,7 +72,7 @@ export function mainMenuCaption(user: UserProfile, brandName: string): string {
     `${E.STICKER.html()} Стикеров сделано: <b>${user.stickers_count}</b>\n` +
     `${E.CALENDAR.html()} В боте с: <b>${joined}</b>` +
     `</blockquote>\n` +
-    `<i>${E.IDEA.html()} Совет: можешь просто кинуть TGS, WebM, PNG или фото прямо сюда — я сам предложу режим.</i>`
+    `<i>${E.IDEA.html()} Совет: можешь просто отправить ZIP с TGS, WebM, PNG или фото прямо сюда — я сам предложу режим.</i>`
   );
 }
 
@@ -243,7 +243,7 @@ export function emojiStudioCaption(params: {
     `${repaintRow}\n` +
     `${E.TAG.html()} ${params.manualTag ? "Общий тег" : "Автотеги · запасной тег"}: <b>${escapeHtml(params.fallbackEmoji)}</b>` +
     `</blockquote>\n` +
-    `${E.UPLOAD.html()} Отправляй <b>TGS 512×512, WebM 100×100, SVG, PNG, WebP, JPG</b>, фото или стикеры, ` +
+    `${E.UPLOAD.html()} Отправляй <b>TGS 512×512 (можно в ZIP), WebM 100×100, SVG, PNG, WebP, JPG</b>, фото или стикеры, ` +
     `а затем нажми <b>Опубликовать</b>.`
   );
 }
@@ -301,7 +301,7 @@ export function stickerStudioCaption(params: {
     `${E.FULLSCREEN.html()} Квадрат 512×512: <b>${params.squareFit ? "Вкл" : "По пропорциям"}</b>\n` +
     `${E.TAG.html()} ${params.manualTag ? "Общий тег" : "Автотеги · запасной тег"}: <b>${escapeHtml(params.fallbackEmoji)}</b>` +
     `</blockquote>\n` +
-    `${E.UPLOAD.html()} Отправляй TGS 512×512, WebM (512 px по длинной стороне), SVG, PNG, WebP, JPG, фото или стикеры (можно пачкой), ` +
+    `${E.UPLOAD.html()} Отправляй TGS 512×512 (можно в ZIP), WebM (512 px по длинной стороне), SVG, PNG, WebP, JPG, фото или стикеры (можно пачкой), ` +
     `а затем нажми <b>Опубликовать</b>.`
   );
 }
@@ -418,7 +418,7 @@ export function infoCaption(brandName: string): string {
     `с компенсацией строк iPhone/iOS и <i>edge-smearing</i>.\n` +
     `${E.TEXT_SPARKLE.html()} <b>Текстовые эмодзи-баннеры</b> — красивые неоновые и VIP-плашки ` +
     `из текста без фотошопа (<code>ПРАЙС</code>, <code>ОТЗЫВЫ</code>, <code>ПОДПИСАТЬСЯ</code>).\n` +
-    `${E.SMILE_SPARKLE.html()} <b>Премиум эмодзи</b> — TGS 512×512, WebM и картинки 100×100, ` +
+    `${E.SMILE_SPARKLE.html()} <b>Премиум эмодзи</b> — TGS 512×512 (можно в ZIP), WebM и картинки 100×100, ` +
     `чистый приём целых альбомов, редактор пака и своя обложка.\n` +
     `${E.STICKER.html()} <b>Стикерпаки</b> — lossless <code>512 px</code> без потери качества, ` +
     `обводка, скругление и мягкая тень.\n` +

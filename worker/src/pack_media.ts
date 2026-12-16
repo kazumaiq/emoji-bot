@@ -2,7 +2,7 @@ import { isTgs } from "./tgs.ts";
 import type { TgMessage } from "./types.ts";
 
 // Store metadata alongside the id in the existing text queue. Old jobs contain plain ids.
-interface Source { tgs?: boolean; emoji?: string; id: string; name: string; video: boolean; order: number }
+interface Source { zipIndex?: number; tgs?: boolean; emoji?: string; id: string; name: string; video: boolean; order: number }
 
 export function isWebm(message: TgMessage): boolean {
   const doc = message.document ?? message.video;

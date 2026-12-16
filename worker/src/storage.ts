@@ -681,11 +681,13 @@ export class BotStorage {
     firstInfo?: ImageInfo | null;
     flushAt: number;
     maxItems?: number;
+    archiveFiles?: string[];
   }): PendingAlbum {
     const existingRows = this.sql
       .exec("SELECT * FROM pending_albums WHERE user_id = ?", params.userId)
       .toArray();
-    let fileIds: string[] = [params.fileId];
+    const incoming = params.archiveFiles ?? [params.fileId];
+    let fileIds = [...incoming];
     let firstInfo: ImageInfo | null = params.firstInfo ?? null;
     let panelMessageId: number | null = params.panelMessageId ?? null;
 
@@ -693,9 +695,8 @@ export class BotStorage {
       const prev = this.rowToPendingAlbum(existingRows[0]);
       if (prev.kind === params.kind && (prev.mediaGroupId === params.mediaGroupId || params.kind === "quick_album")) {
         fileIds = [...prev.fileIds];
-        if (!fileIds.includes(params.fileId) && (!params.maxItems || fileIds.length < params.maxItems)) {
-          fileIds.push(params.fileId);
-        }
+        const fresh = incoming.filter(id => !fileIds.includes(id));
+        if (!params.maxItems || fileIds.length + fresh.length <= params.maxItems) fileIds.push(...fresh);
         if (prev.firstInfo) firstInfo = prev.firstInfo;
         if (panelMessageId === null && prev.panelMessageId !== null) {
           panelMessageId = prev.panelMessageId;

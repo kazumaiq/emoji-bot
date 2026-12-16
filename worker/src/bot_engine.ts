@@ -1,3 +1,4 @@
+import { isZip, MAX_ZIP_BYTES, zipEntries } from "./tgs_zip.ts";
 import { isTgs, MAX_TGS_BYTES } from "./tgs.ts";
 import { isWebm, ordered, packSource, source } from "./pack_media.ts";
 /** Complete Telegram Emoji, Sticker & Seamless Puzzle Studio update handler engine. */
@@ -894,6 +895,10 @@ export class BotEngine {
 
     // Media inputs by state
     if (hasMedia) {
+      if (message.document && isZip(message.document)) {
+        await this.onZip(message);
+        return;
+      }
       if (fsm.state === "replace:collect") {
         await this.collectReplacement(message);
         return;
@@ -1143,6 +1148,64 @@ export class BotEngine {
   }
 
   // --- Quick upload (single image OR clean debounced album) ---
+
+  private async onZip(message: TgMessage) {
+    const user = message.from!;
+    const uid = user.id;
+    const doc = message.document!;
+    const warn = (text: string) => this.tg.sendMessage({ chatId: uid, text: escapeHtml(text) });
+    const before = this.storage.getFsm(uid);
+    if (before.state && !["emoji:collecting", "sticker:collecting", "replace:collect"].includes(before.state)) {
+      await warn("Заверши текущий шаг или отправь /cancel, затем пришли ZIP с TGS.");
+      return;
+    }
+    if ((doc.file_size ?? 0) > MAX_ZIP_BYTES) {
+      await warn("ZIP больше 16 МБ");
+      return;
+    }
+    const entries = await zipEntries(this.tg, doc.file_id);
+    const { state, data } = this.storage.getFsm(uid);
+    if (before.state !== state || before.data.token !== data.token ||
+        before.data.panel_message_id !== data.panel_message_id || before.data.target_pack_id !== data.target_pack_id) {
+      await warn("Режим изменился во время загрузки. Пришли ZIP ещё раз.");
+      return;
+    }
+    this.storage.ensureUser(uid, user.username ?? null, user.first_name ?? "");
+    const files = ordered(entries.map(({ name }, zipIndex) => JSON.stringify({
+      id: doc.file_id, zipIndex, name, order: message.message_id, tgs: true, video: false,
+    })));
+    if (!state) {
+      const pending = this.storage.upsertPendingAlbum({
+        userId: uid, chatId: uid, kind: "quick_album", mediaGroupId: String(message.message_id),
+        fileId: files[0], archiveFiles: files, maxItems: MAX_EMOJI_PACK_ITEMS,
+        flushAt: Date.now() + ALBUM_DEBOUNCE_MS,
+      });
+      if (!pending.fileIds.includes(files[0])) {
+        await warn("В пачке будет больше 200 файлов. ZIP не добавлен.");
+      } else {
+        this.storage.deleteMeta(`quick:${uid}`);
+      }
+      await this.scheduleAlarm(ALBUM_DEBOUNCE_MS);
+      return;
+    }
+    const prefix = state === "replace:collect" ? "replace" : state === "emoji:collecting" ? "emj" : "stk";
+    const limit = prefix === "stk" ? MAX_STICKER_PACK_ITEMS : MAX_EMOJI_PACK_ITEMS;
+    const remaining = limit - this.storage.countQueue(prefix, uid);
+    if (files.length > remaining) {
+      await warn(`В очереди осталось мест: ${remaining}. В ZIP файлов: ${files.length}. Архив не добавлен.`);
+      return;
+    }
+    for (const file of files) this.storage.appendQueue(prefix, uid, file);
+    this.storage.clearPendingAlbum(uid);
+    if (prefix === "replace") {
+      this.storage.updateFsmData(uid, { confirm: null, originals: null });
+      await this.replacePanel(uid);
+    } else if (prefix === "emj") {
+      await this.refreshEmojiPanel(uid, null, uid);
+    } else {
+      await this.refreshStickerPanel(uid, null, uid);
+    }
+  }
 
   private async onQuickImage(message: TgMessage): Promise<void> {
     const from = message.from!;
@@ -1804,7 +1867,7 @@ export class BotEngine {
     rows.push([{ text: "Отмена", callback_data: `pack:view:${data.target_pack_id}:all:0` }]);
     await this.tg.sendMessage({
       chatId: uid,
-      text: `<b>Замена эмодзи · ${escapeHtml(String(data.title))}</b>\n\nЗагружено: ${count} / 200. Пришли один или несколько альбомов. Файлы с номерами расставлю по возрастанию. Ссылка сохранится.\n\nПосле проверки потребуется подтверждение.`,
+      text: `<b>Замена эмодзи · ${escapeHtml(String(data.title))}</b>\n\nЗагружено: ${count} / 200. Пришли альбомы или ZIP с TGS. Файлы с номерами расставлю по возрастанию. Ссылка сохранится.\n\nПосле проверки потребуется подтверждение.`,
       replyMarkup: { inline_keyboard: rows },
     });
   }

@@ -1,3 +1,4 @@
+import { zipEntries } from "./tgs_zip.ts";
 import { checkTgs } from "./tgs.ts";
 import { packInput } from "./tags.ts";
 import { checkWebm, source } from "./pack_media.ts";
@@ -337,8 +338,11 @@ async function uploadPackItem(tg: TelegramClient, job: BuildJob, value: string, 
   const item = source(value);
   const emoji = job.kind === "emoji";
   const stem = job.kind + "_" + String(index + 1).padStart(3, "0");
-  const raw = await tg.downloadFile(item.id);
   try {
+    const raw = item.zipIndex === undefined
+      ? await tg.downloadFile(item.id)
+      : (await zipEntries(tg, item.id))[item.zipIndex]?.bytes;
+    if (!raw) throw Error("Файл не найден в ZIP");
     if (item.tgs) {
       await checkTgs(raw);
       return await tg.uploadStickerFile(job.userId, {

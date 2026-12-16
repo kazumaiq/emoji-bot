@@ -1,3 +1,5 @@
+import { zipSync } from "fflate";
+import { unpackTgs } from "../src/tgs_zip.ts";
 import { gzipSync } from "node:zlib";
 import { checkTgs } from "../src/tgs.ts";
 import { test } from "node:test";
@@ -215,3 +217,50 @@ test("invalid TGS prevents replacing any original emoji", async () => {
   assert.match(t.messages.at(-1).text, /broken\.tgs/);
   t.db.close();
 });
+
+test("ZIP ignores metadata, rejects invalid archives and oversized batches", () => {
+  assert.throws(() => unpackTgs(Buffer.from("not a zip")), /открыть ZIP/);
+  assert.throws(() => unpackTgs(zipSync({ "__MACOSX/._foo.tgs": tgs(), "info.txt": tgs() })), /нет файлов/);
+  assert.throws(() => unpackTgs(zipSync({ "bad.tgs": Buffer.alloc(65537) })), /64 КБ/);
+  const single = tgs();
+  const many = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [i + ".tgs", single]));
+  assert.throws(() => unpackTgs(zipSync(many, { level: 0 })), /200/);
+});
+
+for (const mode of ["quick", "append", "replace", "stickers"]) {
+  test(`ZIP ${mode} keeps filenames, original bytes, order and one download`, async () => {
+    const t = setup(2);
+    const originals = [tgs(), tgs({ op: 60 })];
+    const bytes = zipSync({
+      "folder/10_Snowman.TGS": [originals[1], { level: 0 }],
+      "folder/2_Love.tgs": originals[0],
+      "__MACOSX/folder/._2_Love.tgs": new Uint8Array(1),
+    });
+    const uploads = [];
+    let downloads = 0;
+    t.tg.downloadFile = () => { downloads++; return bytes; };
+    t.tg.uploadStickerFile = (uid, asset, format) => {
+      uploads.push({ asset, format });
+      return { file_id: "zip" + uploads.length };
+    };
+    t.tg.createNewStickerSet = () => true;
+    if (mode === "append") await t.click("emj:use:1");
+    if (mode === "replace") await t.click("pack:replace:1");
+    if (mode === "stickers") await t.click("stk:new");
+    await t.msg({ document: { file_id: "archive", file_name: "Pack.ZIP" } });
+    await t.flush();
+    if (mode === "quick") await t.click(t.button());
+    if (mode === "append") await t.click("emj:publish");
+    if (mode === "stickers") await t.click("stk:publish");
+    if (mode === "replace") { await t.click(t.button()); await t.click(t.button()); }
+    const job = t.storage.getNextJob();
+    assert.equal(job.totalItems, 2);
+    assert.deepEqual(packInput(job, 0).emoji_list, ["❤️"]);
+    assert.deepEqual(packInput(job, 1).emoji_list, ["⛄"]);
+    for (let i = 0; i < 8 && t.storage.getNextJob(); i++) await processNextJobStep(t.tg, t.storage);
+    assert.equal(downloads, 1);
+    assert.deepEqual(uploads.map(u => u.format), ["animated", "animated"]);
+    for (let i = 0; i < 2; i++) assert.equal(Buffer.compare(uploads[i].asset.bytes, originals[i]), 0);
+    t.db.close();
+  });
+}
