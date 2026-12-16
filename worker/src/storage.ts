@@ -657,7 +657,7 @@ export class BotStorage {
 
     if (existingRows.length > 0) {
       const prev = this.rowToPendingAlbum(existingRows[0]);
-      if (prev.mediaGroupId === params.mediaGroupId && prev.kind === params.kind) {
+      if (prev.kind === params.kind && (prev.mediaGroupId === params.mediaGroupId || params.kind === "quick_album")) {
         fileIds = [...prev.fileIds];
         if (!fileIds.includes(params.fileId) && (!params.maxItems || fileIds.length < params.maxItems)) {
           fileIds.push(params.fileId);

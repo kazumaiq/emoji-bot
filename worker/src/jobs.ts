@@ -1,3 +1,4 @@
+import { checkWebm, source } from "./pack_media.ts";
 /** Batched Durable Object Alarm job runner for Puzzles, Custom Emoji Packs, and Sticker Packs.
  *
  * Splits heavy multi-tile / multi-image builds into fast alarm slices so each invocation stays
@@ -316,6 +317,35 @@ async function stepPuzzleJob(
   });
 }
 
+async function uploadPackItem(tg: TelegramClient, job: BuildJob, value: string, index: number) {
+  const item = source(value);
+  const emoji = job.kind === "emoji";
+  const stem = job.kind + "_" + String(index + 1).padStart(3, "0");
+  const raw = await tg.downloadFile(item.id);
+  try {
+    if (item.video) {
+      checkWebm(raw, emoji);
+      return await tg.uploadStickerFile(job.userId, {
+        bytes: raw, filename: stem + ".webm", contentType: "video/webm",
+      }, "video");
+    }
+    const asset = emoji
+      ? await makeCustomEmoji(raw, {
+          fitMode: job.fitMode ?? "fit", sharpen: job.sharpen ?? true, stem,
+        })
+      : await makeSticker(raw, {
+          outlinePx: job.outlinePx ?? 0, roundedCorners: Boolean(job.rounded),
+          shadow: Boolean(job.shadow), squareFit: Boolean(job.squareFit), stem,
+        });
+    return await tg.uploadStickerFile(job.userId, {
+      bytes: asset.data, filename: asset.filename, contentType: "image/" + asset.mimeExt,
+    }, "static");
+  } catch (error) {
+    throw Error((item.name || "Файл №" + (index + 1)) + ": " +
+      (error instanceof Error ? error.message : String(error)));
+  }
+}
+
 async function stepEmojiJob(
   tg: TelegramClient,
   storage: BotStorage,
@@ -329,21 +359,7 @@ async function stepEmojiJob(
     const endIdx = Math.min(total, startIdx + EMOJI_UPLOAD_BATCH);
 
     for (let i = startIdx; i < endIdx; i++) {
-      const raw = await tg.downloadFile(fileIds[i]);
-      const asset = await makeCustomEmoji(raw, {
-        fitMode: job.fitMode ?? "fit",
-        sharpen: job.sharpen ?? true,
-        stem: `emoji_${String(i + 1).padStart(3, "0")}`,
-      });
-      const uploaded = await tg.uploadStickerFile(
-        job.userId,
-        {
-          bytes: asset.data,
-          filename: asset.filename,
-          contentType: asset.mimeExt === "png" ? "image/png" : "image/webp",
-        },
-        "static",
-      );
+      const uploaded = await uploadPackItem(tg, job, fileIds[i], i);
       job.uploadedFileIds.push(uploaded.file_id);
     }
 
@@ -372,9 +388,9 @@ async function stepEmojiJob(
       const title = (job.customTitle || `Эмодзи by @${me.username}`).slice(0, 64);
       const firstBatch: InputSticker[] = job.uploadedFileIds
         .slice(0, MAX_INITIAL_STICKERS)
-        .map((fid) => ({
+        .map((fid, i) => ({
           sticker: fid,
-          format: "static",
+          format: source(fileIds[i]).video ? "video" : "static",
           emoji_list: [job.fallbackEmoji],
         }));
 
@@ -410,7 +426,7 @@ async function stepEmojiJob(
         name: job.shortName,
         sticker: {
           sticker: job.uploadedFileIds[i],
-          format: "static",
+          format: source(fileIds[i]).video ? "video" : "static",
           emoji_list: [job.fallbackEmoji],
         },
       });
@@ -476,23 +492,7 @@ async function stepStickerJob(
     const endIdx = Math.min(total, startIdx + STICKER_UPLOAD_BATCH);
 
     for (let i = startIdx; i < endIdx; i++) {
-      const raw = await tg.downloadFile(fileIds[i]);
-      const asset = await makeSticker(raw, {
-        outlinePx: job.outlinePx ?? 0,
-        roundedCorners: Boolean(job.rounded),
-        shadow: Boolean(job.shadow),
-        squareFit: Boolean(job.squareFit),
-        stem: `sticker_${String(i + 1).padStart(3, "0")}`,
-      });
-      const uploaded = await tg.uploadStickerFile(
-        job.userId,
-        {
-          bytes: asset.data,
-          filename: asset.filename,
-          contentType: asset.mimeExt === "png" ? "image/png" : "image/webp",
-        },
-        "static",
-      );
+      const uploaded = await uploadPackItem(tg, job, fileIds[i], i);
       job.uploadedFileIds.push(uploaded.file_id);
     }
 
@@ -521,9 +521,9 @@ async function stepStickerJob(
       const title = (job.customTitle || `Стикеры by @${me.username}`).slice(0, 64);
       const firstBatch: InputSticker[] = job.uploadedFileIds
         .slice(0, MAX_INITIAL_STICKERS)
-        .map((fid) => ({
+        .map((fid, i) => ({
           sticker: fid,
-          format: "static",
+          format: source(fileIds[i]).video ? "video" : "static",
           emoji_list: [job.fallbackEmoji],
         }));
 
@@ -558,7 +558,7 @@ async function stepStickerJob(
         name: job.shortName,
         sticker: {
           sticker: job.uploadedFileIds[i],
-          format: "static",
+          format: source(fileIds[i]).video ? "video" : "static",
           emoji_list: [job.fallbackEmoji],
         },
       });

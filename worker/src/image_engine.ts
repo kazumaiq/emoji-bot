@@ -17,6 +17,7 @@ export const MAX_PUZZLE_TILES = 100;
 export const MAX_PUZZLE_DIM = 12;
 
 export interface ImageCodecs {
+  decodeSvg?: (bytes: Uint8Array) => Promise<RgbaImage>;
   decodeJpeg: (bytes: Uint8Array) => Promise<RgbaImage>;
   decodeWebp: (bytes: Uint8Array) => Promise<RgbaImage>;
   encodeWebp: (image: RgbaImage, opts?: { lossless?: boolean; quality?: number }) => Promise<Uint8Array>;
@@ -174,7 +175,7 @@ export async function decodeImage(
   rawBytes: Uint8Array,
   codecs: ImageCodecs = defaultCodecs,
 ): Promise<{ image: RgbaImage; info: ImageInfo }> {
-  const fmt = detectImageFormat(rawBytes);
+  let fmt: string = detectImageFormat(rawBytes);
   let image: RgbaImage;
   if (fmt === "PNG") {
     image = await decodePng(rawBytes);
@@ -182,8 +183,11 @@ export async function decodeImage(
     image = await codecs.decodeJpeg(rawBytes);
   } else if (fmt === "WEBP") {
     image = await codecs.decodeWebp(rawBytes);
+  } else if (codecs.decodeSvg && /<svg[\s>]/i.test(new TextDecoder().decode(rawBytes.subarray(0, 4096)))) {
+    image = await codecs.decodeSvg(rawBytes);
+    fmt = "SVG";
   } else {
-    throw new Error("Unsupported image format. Send PNG, JPG, or WebP.");
+    throw new Error("Нужен PNG, JPG, WebP или SVG.");
   }
 
   let hasAlpha = false;

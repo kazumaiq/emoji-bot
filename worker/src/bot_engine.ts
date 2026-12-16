@@ -1,3 +1,4 @@
+import { isWebm, ordered, packSource, source } from "./pack_media.ts";
 /** Complete Telegram Emoji, Sticker & Seamless Puzzle Studio update handler engine. */
 
 import { E, EFFECTS, getEffectId, nextEffectKey } from "./emojis.ts";
@@ -95,12 +96,12 @@ import {
 } from "./types.ts";
 
 const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
-const ALLOWED_EXTS = new Set([".png", ".webp", ".jpg", ".jpeg"]);
+const ALLOWED_EXTS = new Set([".png", ".webp", ".jpg", ".jpeg", ".svg"]);
 const OUTLINE_CYCLE = [0, 10, 16];
 const PAGE_SIZE = 6;
 const EDITOR_PAGE_SIZE = 8;
 const SUB_CACHE_TTL_MS = 5 * 60 * 1000;
-const ALBUM_DEBOUNCE_MS = 850;
+const ALBUM_DEBOUNCE_MS = 1800;
 
 export const DEFAULT_REQUIRED_CHANNELS: readonly RequiredChannel[] = [
   {
@@ -324,27 +325,18 @@ export class BotEngine {
             hasAlpha: true,
             sourceFormat: "IMAGE",
           };
+          const files = ordered(album.fileIds);
+          const token = crypto.randomUUID().slice(0, 8);
           this.storage.setMeta(
             `quick:${album.userId}`,
-            JSON.stringify({
-              fileId: album.fileIds[0],
-              fileIds: album.fileIds,
-              info: fallbackInfo,
-            }),
+            JSON.stringify({ fileId: files[0], fileIds: files, info: fallbackInfo, token }),
           );
-          if (album.fileIds.length === 1) {
-            await this.tg.sendMessage({
-              chatId: album.chatId,
-              text: quickImageCaption(fallbackInfo),
-              replyMarkup: quickImageKb(),
-            });
-          } else {
-            await this.tg.sendMessage({
-              chatId: album.chatId,
-              text: quickAlbumCaption(album.fileIds.length, album.firstInfo),
-              replyMarkup: quickAlbumKb(album.fileIds.length),
-            });
-          }
+          const video = files.some(file => source(file).video);
+          await this.tg.sendMessage({
+            chatId: album.chatId,
+            text: quickAlbumCaption(files.length, video),
+            replyMarkup: quickAlbumKb(files.length, token, !source(files[0]).video),
+          });
         }
       } catch (err) {
         console.error("Error flushing pending album for user", album.userId, err);
@@ -363,14 +355,22 @@ export class BotEngine {
     let fileSize: number | undefined;
     let hintInfo: ImageInfo | undefined;
 
+    if (isWebm(message)) {
+      const video = message.document ?? message.video ?? message.sticker!;
+      if (needDownload) return { fileId: "", error: "Для пазла или обложки нужна картинка." };
+      if ((video.file_size ?? 0) > 256 * 1024) {
+        return { fileId: "", error: "WebM больше 256 КБ. Уменьши размер и отправь снова." };
+      }
+      return { fileId: packSource(message, video.file_id) };
+    }
     if (message.document) {
       const doc = message.document;
       const mime = (doc.mime_type ?? "").toLowerCase();
       const ext = getFileExtension(doc.file_name);
-      if (!mime.startsWith("image/") && !ALLOWED_EXTS.has(ext)) {
+      if (!["image/png", "image/webp", "image/jpeg", "image/svg+xml"].includes(mime) && !ALLOWED_EXTS.has(ext)) {
         return {
           fileId: "",
-          error: "Этот файл не похож на изображение. Отправь <b>PNG</b>, <b>WebP</b> или <b>JPG</b>.",
+          error: "Поддерживаются PNG, WebP, JPG, SVG и WebM VP9.",
         };
       }
       fileId = doc.file_id;
@@ -419,8 +419,8 @@ export class BotEngine {
       };
     }
 
-    if (!needDownload && hintInfo) {
-      return { fileId, info: hintInfo };
+    if (!needDownload) {
+      return { fileId: packSource(message, fileId), info: hintInfo };
     }
 
     let raw: Uint8Array;
@@ -868,7 +868,7 @@ export class BotEngine {
     }
 
     const fsm = this.storage.getFsm(uid);
-    const hasMedia = Boolean(message.photo || message.document || message.sticker);
+    const hasMedia = Boolean(message.photo || message.document || message.sticker || message.video);
 
     // Media inputs by state
     if (hasMedia) {
@@ -957,6 +957,7 @@ export class BotEngine {
     const from = message.from!;
     this.storage.clearFsm(from.id);
     this.storage.clearPendingAlbum(from.id);
+    this.storage.deleteMeta(`quick:${from.id}`);
     const user = this.storage.ensureUser(from.id, from.username ?? null, from.first_name ?? "");
 
     if (user.animations_enabled && isStartCmd) {
@@ -1121,19 +1122,26 @@ export class BotEngine {
     const uid = from.id;
     this.storage.ensureUser(uid, from.username ?? null, from.first_name ?? "");
 
-    if (message.media_group_id) {
+    if (message.media_group_id || message.document || message.video || isWebm(message)) {
       const extracted = await this.extractImageFromMessage(message, false);
-      if (extracted.error || !extracted.fileId) return;
-      this.storage.upsertPendingAlbum({
+      if (extracted.error || !extracted.fileId) {
+        await this.tg.sendMessage({ chatId: message.chat.id, text: extracted.error ?? "Файл пропущен" });
+        return;
+      }
+      this.storage.deleteMeta(`quick:${uid}`);
+      const pending = this.storage.upsertPendingAlbum({
         userId: uid,
         chatId: message.chat.id,
         kind: "quick_album",
-        mediaGroupId: message.media_group_id,
+        mediaGroupId: message.media_group_id ?? String(message.message_id),
         fileId: extracted.fileId,
         firstInfo: extracted.info ?? null,
         flushAt: Date.now() + ALBUM_DEBOUNCE_MS,
         maxItems: MAX_EMOJI_PACK_ITEMS,
       });
+      if (!pending.fileIds.includes(extracted.fileId)) {
+        await this.tg.sendMessage({ chatId: message.chat.id, text: "Лимит пачки — 200 файлов. Лишний файл не добавлен." });
+      }
       await this.scheduleAlarm(ALBUM_DEBOUNCE_MS);
       return;
     }
@@ -1206,6 +1214,7 @@ export class BotEngine {
     if (data === "nav:home") {
       this.storage.clearFsm(uid);
       this.storage.clearPendingAlbum(uid);
+      this.storage.deleteMeta(`quick:${uid}`);
       const user = this.storage.ensureUser(uid, cb.from.username ?? null, cb.from.first_name ?? "");
       if (msg) {
         await this.bannerNav.editOrSendScreen(
@@ -1726,19 +1735,43 @@ export class BotEngine {
     const parsed = JSON.parse(rawMeta) as {
       fileId: string;
       fileIds?: string[];
+      token?: string;
       info: ImageInfo;
     };
+    if (parsed.token !== cb.data?.split(":")[2]) {
+      await this.tg.answerCallbackQuery(cb.id, "Выбери действие под последней пачкой", true);
+      return;
+    }
     const allIds =
       Array.isArray(parsed.fileIds) && parsed.fileIds.length > 0
         ? parsed.fileIds
         : [parsed.fileId];
 
+    const sticker = action === "fast_sticker" || action === "album_sticker";
+    if (sticker && allIds.length > MAX_STICKER_PACK_ITEMS) {
+      await this.tg.answerCallbackQuery(cb.id, "В стикерпак помещается до 120 файлов", true);
+      return;
+    }
+    if (action === "fast_emoji" || action === "fast_sticker") {
+      if (!parsed.token || this.storage.hasActiveJobForUser(uid)) {
+        await this.tg.answerCallbackQuery(cb.id, "Проверь последнюю пачку или дождись сборки", true);
+        return;
+      }
+      this.storage.deleteMeta(`quick:${uid}`);
+      if (sticker) await this.cbStickerPublish(cb, allIds);
+      else await this.cbEmojiPublish(cb, allIds);
+      return;
+    }
     if (action === "puzzle") {
-      const rawBytes = await this.tg.downloadFile(allIds[0]);
-      await this.openPuzzleConfigurator(cb.message, uid, allIds[0], rawBytes, parsed.info, false);
+      const id = source(allIds[0]).id;
+      const rawBytes = await this.tg.downloadFile(id);
+      const info = inspectImageHeader(rawBytes) ?? (await decodeImage(rawBytes)).info;
+      await this.openPuzzleConfigurator(cb.message, uid, id, rawBytes, info, false);
     } else if (action === "emoji" || action === "album_emoji") {
+      this.storage.deleteMeta(`quick:${uid}`);
       await this.startEmojiSession(cb.message, uid, null, allIds, false);
     } else if (action === "sticker" || action === "album_sticker") {
+      this.storage.deleteMeta(`quick:${uid}`);
       await this.startStickerSession(cb.message, uid, null, allIds, false);
     }
     await this.tg.answerCallbackQuery(cb.id);
@@ -2318,15 +2351,17 @@ export class BotEngine {
     const uid = message.from!.id;
     const extracted = await this.extractImageFromMessage(message, false);
     if (extracted.error || !extracted.fileId) {
-      if (!message.media_group_id) {
-        await this.tg.sendMessage({
-          chatId: message.chat.id,
-          text: `<blockquote>${E.WARNING.html()} ${extracted.error ?? "Не удалось добавить изображение."}</blockquote>`,
-        });
-      }
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text: `<blockquote>${E.WARNING.html()} ${extracted.error ?? "Не удалось добавить изображение."}</blockquote>`,
+      });
       return;
     }
 
+    if (this.storage.countQueue("emj", uid) >= MAX_EMOJI_PACK_ITEMS) {
+      await this.tg.sendMessage({ chatId: message.chat.id, text: "Пак заполнен. Новый файл не добавлен." });
+      return;
+    }
     const queued = this.storage.appendQueue("emj", uid, extracted.fileId);
     const { data } = this.storage.getFsm(uid);
     const panelMid = typeof data.panel_message_id === "number" ? data.panel_message_id : null;
@@ -2440,7 +2475,7 @@ export class BotEngine {
     await this.refreshEmojiPanel(message.chat.id, null, uid);
   }
 
-  private async cbEmojiPublish(cb: TgCallbackQuery): Promise<void> {
+  private async cbEmojiPublish(cb: TgCallbackQuery, instant?: string[]): Promise<void> {
     if (!cb.message) {
       await this.tg.answerCallbackQuery(cb.id);
       return;
@@ -2451,13 +2486,13 @@ export class BotEngine {
       return;
     }
 
-    const fileIds = this.storage.readQueue("emj", uid);
+    const fileIds = instant ?? ordered(this.storage.readQueue("emj", uid));
     if (fileIds.length === 0) {
       await this.tg.answerCallbackQuery(cb.id, "Сначала отправь хотя бы одну картинку!", true);
       return;
     }
 
-    const { data } = this.storage.getFsm(uid);
+    const data: Record<string, unknown> = instant ? {} : this.storage.getFsm(uid).data;
     const targetPackId = typeof data.target_pack_id === "number" ? data.target_pack_id : null;
     const targetPack = targetPackId ? this.storage.getPack(targetPackId, uid) : null;
     if (targetPack && targetPack.items_count + fileIds.length > MAX_EMOJI_PACK_ITEMS) {
@@ -2478,7 +2513,7 @@ export class BotEngine {
     });
 
     this.storage.clearQueue("emj", uid);
-    this.storage.clearPendingAlbum(uid);
+    if (!instant) this.storage.clearPendingAlbum(uid);
     this.storage.clearFsm(uid);
 
     const job: BuildJob = {
@@ -2624,15 +2659,17 @@ export class BotEngine {
     const uid = message.from!.id;
     const extracted = await this.extractImageFromMessage(message, false);
     if (extracted.error || !extracted.fileId) {
-      if (!message.media_group_id) {
-        await this.tg.sendMessage({
-          chatId: message.chat.id,
-          text: `<blockquote>${E.WARNING.html()} ${extracted.error ?? "Не удалось добавить изображение."}</blockquote>`,
-        });
-      }
+      await this.tg.sendMessage({
+        chatId: message.chat.id,
+        text: `<blockquote>${E.WARNING.html()} ${extracted.error ?? "Не удалось добавить изображение."}</blockquote>`,
+      });
       return;
     }
 
+    if (this.storage.countQueue("stk", uid) >= MAX_STICKER_PACK_ITEMS) {
+      await this.tg.sendMessage({ chatId: message.chat.id, text: "Пак заполнен. Новый файл не добавлен." });
+      return;
+    }
     const queued = this.storage.appendQueue("stk", uid, extracted.fileId);
     const { data } = this.storage.getFsm(uid);
     const panelMid = typeof data.panel_message_id === "number" ? data.panel_message_id : null;
@@ -2745,7 +2782,7 @@ export class BotEngine {
     await this.refreshStickerPanel(message.chat.id, null, uid);
   }
 
-  private async cbStickerPublish(cb: TgCallbackQuery): Promise<void> {
+  private async cbStickerPublish(cb: TgCallbackQuery, instant?: string[]): Promise<void> {
     if (!cb.message) {
       await this.tg.answerCallbackQuery(cb.id);
       return;
@@ -2756,13 +2793,13 @@ export class BotEngine {
       return;
     }
 
-    const fileIds = this.storage.readQueue("stk", uid);
+    const fileIds = instant ?? ordered(this.storage.readQueue("stk", uid));
     if (fileIds.length === 0) {
       await this.tg.answerCallbackQuery(cb.id, "Сначала отправь хотя бы одну картинку!", true);
       return;
     }
 
-    const { data } = this.storage.getFsm(uid);
+    const data: Record<string, unknown> = instant ? {} : this.storage.getFsm(uid).data;
     const targetPackId = typeof data.target_pack_id === "number" ? data.target_pack_id : null;
     const targetPack = targetPackId ? this.storage.getPack(targetPackId, uid) : null;
     if (targetPack && targetPack.items_count + fileIds.length > MAX_STICKER_PACK_ITEMS) {
@@ -2783,7 +2820,7 @@ export class BotEngine {
     });
 
     this.storage.clearQueue("stk", uid);
-    this.storage.clearPendingAlbum(uid);
+    if (!instant) this.storage.clearPendingAlbum(uid);
     this.storage.clearFsm(uid);
 
     const job: BuildJob = {

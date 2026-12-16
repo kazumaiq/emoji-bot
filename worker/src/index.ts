@@ -1,3 +1,5 @@
+import svgWasm from "@resvg/resvg-wasm/index_bg.wasm";
+import { renderSvg } from "./svg.ts";
 /** Cloudflare Workers Free entrypoint + SQLite Durable Object for Telegram Emoji Studio Bot.
  *
  * Runs 100% on the Cloudflare Workers Free plan (NO Containers, NO $5 Paid plan required):
@@ -18,6 +20,7 @@ import { TelegramClient } from "./telegram.ts";
 import type { Env, TgUpdate } from "./types.ts";
 
 registerDefaultCodecs({
+  decodeSvg: bytes => renderSvg(bytes, svgWasm),
   decodeJpeg: decodeJpegWasm,
   decodeWebp: decodeWebpWasm,
   encodeWebp: encodeWebpWasm,

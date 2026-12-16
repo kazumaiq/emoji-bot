@@ -199,7 +199,7 @@ export interface TgMessage {
   document?: TgDocument;
   sticker?: TgSticker;
   animation?: TgAnimation;
-  video?: { file_id: string };
+  video?: { file_id: string; file_size?: number; file_name?: string; mime_type?: string };
 }
 
 export interface TgCallbackQuery {

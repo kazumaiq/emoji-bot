@@ -126,25 +126,20 @@ export function quickImageKb(): InlineKeyboardMarkup {
   };
 }
 
-export function quickAlbumKb(count: number): InlineKeyboardMarkup {
-  return {
-    inline_keyboard: [
-      [
-        btn(`Эмодзи-пак (${count})`, {
-          callbackData: "quick:album_emoji",
-          icon: E.SMILE_SPARKLE,
-          style: "primary",
-        }),
-        btn(`Стикерпак (${count})`, {
-          callbackData: "quick:album_sticker",
-          icon: E.STICKER,
-          style: "primary",
-        }),
-      ],
-      [btn("Пазл (из 1-го фото)", { callbackData: "quick:puzzle", icon: E.PUZZLE })],
-      [btn("Отмена", { callbackData: "nav:home", icon: E.CROSS, style: "danger" })],
-    ],
-  };
+export function quickAlbumKb(count: number, token?: string, puzzle = true): InlineKeyboardMarkup {
+  const action = (name: string) => "quick:" + name + (token ? ":" + token : "");
+  const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
+  if (token) {
+    rows.push([btn("Собрать эмодзи · 100×100", { callbackData: action("fast_emoji"), style: "success" })]);
+    if (count <= 120) rows.push([btn("Собрать стикеры · 512 px", { callbackData: action("fast_sticker"), style: "success" })]);
+  }
+  rows.push([
+    btn("Настроить эмодзи", { callbackData: action("album_emoji"), icon: E.SMILE_SPARKLE }),
+    btn("Настроить стикеры", { callbackData: action("album_sticker"), icon: E.STICKER }),
+  ]);
+  if (puzzle) rows.push([btn("Пазл из первого файла", { callbackData: action("puzzle"), icon: E.PUZZLE })]);
+  rows.push([btn("Отмена", { callbackData: "nav:home", icon: E.CROSS, style: "danger" })]);
+  return { inline_keyboard: rows };
 }
 
 export function puzzleConfigKb(params: {

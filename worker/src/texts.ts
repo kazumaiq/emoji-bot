@@ -242,7 +242,7 @@ export function emojiStudioCaption(params: {
     `${repaintRow}\n` +
     `${E.TAG.html()} Символ-тег: <b>${escapeHtml(params.fallbackEmoji)}</b>` +
     `</blockquote>\n` +
-    `${E.UPLOAD.html()} Отправляй <b>PNG файлом</b> (для лучшего качества), фото или стикеры, ` +
+    `${E.UPLOAD.html()} Отправляй <b>WebM 100×100, SVG, PNG, WebP, JPG</b>, фото или стикеры, ` +
     `а затем нажми <b>Опубликовать</b>.`
   );
 }
@@ -298,7 +298,7 @@ export function stickerStudioCaption(params: {
     `${E.FULLSCREEN.html()} Квадрат 512×512: <b>${params.squareFit ? "Вкл" : "По пропорциям"}</b>\n` +
     `${E.TAG.html()} Эмодзи-тег: <b>${escapeHtml(params.fallbackEmoji)}</b>` +
     `</blockquote>\n` +
-    `${E.UPLOAD.html()} Отправляй PNG-файлы, фото или стикеры (можно пачкой), ` +
+    `${E.UPLOAD.html()} Отправляй WebM (512 px по длинной стороне), SVG, PNG, WebP, JPG, фото или стикеры (можно пачкой), ` +
     `а затем нажми <b>Опубликовать</b>.`
   );
 }
@@ -434,16 +434,11 @@ export function infoCaption(brandName: string): string {
   );
 }
 
-export function quickAlbumCaption(count: number, firstInfo?: ImageInfo | null): string {
-  const sizeLine = firstInfo
-    ? `\n${E.PHOTO.html()} Первое фото: <b>${firstInfo.width}×${firstInfo.height} px</b> (${escapeHtml(firstInfo.sourceFormat)})`
-    : "";
+export function quickAlbumCaption(count: number, video = false): string {
   return (
-    `${E.FLASH.html()} <b>Получен альбом из ${count} картинок!</b>\n\n` +
-    `<blockquote>` +
-    `${E.CARDS_STACK.html()} Файлов в пачке: <b>${count}</b> шт.${sizeLine}` +
-    `</blockquote>\n` +
-    `${E.MAGIC_WAND.html()} Куда загрузить весь альбом?`
+    `${E.FLASH.html()} <b>Принято файлов: ${count}</b>\n\n` +
+    (video ? "<blockquote>WebM загружается без изменений. Нужен VP9 без звука, до 3 с, 30 FPS и 256 КБ. Для эмодзи — 100×100, для стикеров — 512 px по длинной стороне.</blockquote>\n" : "") +
+    "Выбери размер для быстрой сборки. Чтобы задать название или добавить файлы, нажми «Настроить»."
   );
 }
 
