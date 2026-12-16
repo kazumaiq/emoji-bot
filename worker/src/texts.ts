@@ -214,6 +214,7 @@ export function emojiStudioCaption(params: {
   needsRepainting: boolean;
   sharpen: boolean;
   fallbackEmoji: string;
+  manualTag?: boolean;
   customTitle?: string | null;
   isExistingPack: boolean;
 }): string {
@@ -240,7 +241,7 @@ export function emojiStudioCaption(params: {
     `${E.CROP.html()} Кадрирование: <b>${fitLabel}</b>\n` +
     `${E.BRIGHTNESS.html()} Чёткость 100×100: <b>${sharpLabel}</b>` +
     `${repaintRow}\n` +
-    `${E.TAG.html()} Символ-тег: <b>${escapeHtml(params.fallbackEmoji)}</b>` +
+    `${E.TAG.html()} ${params.manualTag ? "Общий тег" : "Автотеги · запасной тег"}: <b>${escapeHtml(params.fallbackEmoji)}</b>` +
     `</blockquote>\n` +
     `${E.UPLOAD.html()} Отправляй <b>WebM 100×100, SVG, PNG, WebP, JPG</b>, фото или стикеры, ` +
     `а затем нажми <b>Опубликовать</b>.`
@@ -252,8 +253,9 @@ export function emojiDoneCaption(
   newEmojiIds: string[],
   fallbackEmoji: string,
   createdNew: boolean,
+  replaced = false,
 ): string {
-  const action = createdNew ? "Эмодзи-пак создан!" : "Эмодзи добавлены в пак!";
+  const action = replaced ? "Все эмодзи заменены!" : createdNew ? "Эмодзи-пак создан!" : "Эмодзи добавлены в пак!";
   const fb = escapeHtml(fallbackEmoji);
   const previewIcons = newEmojiIds
     .slice(0, 24)
@@ -281,6 +283,7 @@ export function stickerStudioCaption(params: {
   shadow: boolean;
   squareFit: boolean;
   fallbackEmoji: string;
+  manualTag?: boolean;
   customTitle?: string | null;
 }): string {
   const packLabel = escapeHtml(
@@ -296,7 +299,7 @@ export function stickerStudioCaption(params: {
     `${E.SQUARE.html()} Скругление углов: <b>${params.rounded ? "Вкл" : "Выкл"}</b>\n` +
     `${E.DROP.html()} Мягкая тень: <b>${params.shadow ? "Вкл" : "Выкл"}</b>\n` +
     `${E.FULLSCREEN.html()} Квадрат 512×512: <b>${params.squareFit ? "Вкл" : "По пропорциям"}</b>\n` +
-    `${E.TAG.html()} Эмодзи-тег: <b>${escapeHtml(params.fallbackEmoji)}</b>` +
+    `${E.TAG.html()} ${params.manualTag ? "Общий тег" : "Автотеги · запасной тег"}: <b>${escapeHtml(params.fallbackEmoji)}</b>` +
     `</blockquote>\n` +
     `${E.UPLOAD.html()} Отправляй WebM (512 px по длинной стороне), SVG, PNG, WebP, JPG, фото или стикеры (можно пачкой), ` +
     `а затем нажми <b>Опубликовать</b>.`
@@ -438,7 +441,7 @@ export function quickAlbumCaption(count: number, video = false): string {
   return (
     `${E.FLASH.html()} <b>Принято файлов: ${count}</b>\n\n` +
     (video ? "<blockquote>WebM загружается без изменений. Нужен VP9 без звука, до 3 с, 30 FPS и 256 КБ. Для эмодзи — 100×100, для стикеров — 512 px по длинной стороне.</blockquote>\n" : "") +
-    "Выбери размер для быстрой сборки. Чтобы задать название или добавить файлы, нажми «Настроить»."
+    "Выбери размер для быстрой сборки. Для своего названия нажми «Назвать». Теги подберу по именам файлов."
   );
 }
 

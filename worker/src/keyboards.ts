@@ -137,6 +137,10 @@ export function quickAlbumKb(count: number, token?: string, puzzle = true): Inli
     btn("Настроить эмодзи", { callbackData: action("album_emoji"), icon: E.SMILE_SPARKLE }),
     btn("Настроить стикеры", { callbackData: action("album_sticker"), icon: E.STICKER }),
   ]);
+  if (token) rows.push([
+    btn("Назвать эмодзи-пак", { callbackData: action("name_emoji"), icon: E.PENCIL }),
+    btn("Назвать стикерпак", { callbackData: action("name_sticker"), icon: E.PENCIL }),
+  ]);
   if (puzzle) rows.push([btn("Пазл из первого файла", { callbackData: action("puzzle"), icon: E.PUZZLE })]);
   rows.push([btn("Отмена", { callbackData: "nav:home", icon: E.CROSS, style: "danger" })]);
   return { inline_keyboard: rows };
@@ -329,6 +333,8 @@ export function emojiDoneKb(pack: PackRecord): InlineKeyboardMarkup {
         btn("Добавить ещё", { callbackData: `emj:use:${pack.id}`, icon: E.ADD_MORE, style: "success" }),
         btn("Мои паки", { callbackData: "packs:emoji:0", icon: E.CARDS_STACK }),
       ],
+      [btn("Переименовать", { callbackData: `pack:rename:${pack.id}` }),
+       btn("Статистика", { callbackData: `pack:stats:${pack.id}` })],
       [btn("В меню", { callbackData: "nav:home", icon: E.HOME })],
     ],
   };
@@ -403,6 +409,8 @@ export function stickerDoneKb(pack: PackRecord): InlineKeyboardMarkup {
         btn("Добавить ещё", { callbackData: `stk:use:${pack.id}`, icon: E.ADD_MORE, style: "success" }),
         btn("Мои паки", { callbackData: "packs:sticker:0", icon: E.CARDS_STACK }),
       ],
+      [btn("Переименовать", { callbackData: `pack:rename:${pack.id}` }),
+       btn("Статистика", { callbackData: `pack:stats:${pack.id}` })],
       [btn("В меню", { callbackData: "nav:home", icon: E.HOME })],
     ],
   };
@@ -554,6 +562,10 @@ export function packDetailKb(
     ]);
   }
 
+  if (pack.pack_type === "emoji") {
+    rows.push([btn("Заменить все эмодзи", { callbackData: `pack:replace:${pack.id}`, icon: E.EDIT })]);
+  }
+  rows.push([btn("Статистика и ссылка", { callbackData: `pack:stats:${pack.id}`, icon: E.STATS })]);
   rows.push([btn("К списку", { callbackData: `packs:${backFilter}:${backPage}`, icon: E.BACK })]);
   return { inline_keyboard: rows };
 }

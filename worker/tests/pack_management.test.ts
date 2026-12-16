@@ -1,0 +1,142 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { BotStorage } from "../src/storage.ts";
+import { BotEngine } from "../src/bot_engine.ts";
+import { packInput } from "../src/tags.ts";
+import { processNextJobStep } from "../src/jobs.ts";
+
+function setup(count = 3) {
+  const db = new DatabaseSync(":memory:");
+  const storage = new BotStorage({
+    exec(query, ...args) {
+      if (query.includes("CREATE TABLE")) return db.exec(query);
+      const rows = db.prepare(query).all(...args);
+      return { toArray: () => rows };
+    },
+  });
+  storage.setRequiredChannelsEnabled(false);
+  storage.ensureUser(42, null, "Owner");
+  const pack = storage.createPackRecord({
+    userId: 42, packType: "emoji", title: "Frost", shortName: "frost_by_test_bot", itemsCount: count,
+  });
+  const item = id => ({ file_id: id, file_unique_id: id, custom_emoji_id: id });
+  const stickers = Array.from({ length: count }, (_, i) => item("old" + i));
+  const messages = [];
+  const tg = {
+    sendMessage(params) { messages.push(params); return { message_id: messages.length }; },
+    answerCallbackQuery() {}, deleteMessage() {}, editMessageText() {},
+    getMe() { return { username: "test_bot" }; },
+    getStickerSet() { return { title: "Frost", stickers: [...stickers] }; },
+    replaceStickerInSet(uid, name, old, input) {
+      assert.equal(uid, 42);
+      assert.equal(name, pack.short_name);
+      stickers[stickers.findIndex(x => x.file_id === old)] = item(input.sticker);
+    },
+    deleteStickerFromSet(id) { assert.equal(stickers.pop().file_id, id); },
+    addStickerToSet({ sticker }) { stickers.push(item(sticker.sticker)); },
+  };
+  const engine = new BotEngine(tg, storage, {
+    sendScreen() { return { message_id: 55 }; },
+    editOrSendScreen() { return { message_id: 55 }; },
+  }, "Test", async () => {});
+  let n = 0;
+  const msg = (body, id = 42) => engine.handleUpdate({ update_id: ++n,
+    message: { from: { id }, chat: { id, type: "private" }, message_id: n, ...body } });
+  const click = (data, id = 42) => engine.handleUpdate({ update_id: ++n, callback_query: {
+    id: String(n), from: { id }, message: { chat: { id, type: "private" } }, data,
+  } });
+  const button = () => messages.at(-1).replyMarkup.inline_keyboard[0][0].callback_data;
+  const file = i => msg({ document: { file_id: "new" + i, file_name: i + "_Love.webm" } });
+  const flush = () => engine.flushDueAlbums(Date.now() + 10000);
+  return { storage, tg, click, file, button, flush, stickers, msg, messages, pack, db };
+}
+
+test("only the owner can start replacement, adding a file revokes confirmation", async () => {
+  const t = setup();
+  await t.click("pack:replace:1", 123);
+  assert.equal(t.storage.getFsm(123).state, null);
+  await t.click("pack:replace:1");
+  await t.file(1);
+  await t.flush();
+  await t.click(t.button());
+  const stale = t.button();
+  await t.file(2);
+  await t.click(stale);
+  assert.equal(t.storage.getNextJob(), null);
+  t.db.close();
+});
+
+for (const [before, after] of [[13, 2], [2, 13], [10, 10]]) {
+  test(`replace ${before} → ${after}, keeping the same pack`, async () => {
+    const t = setup(before);
+    await t.click("pack:replace:1");
+    for (let i = 0; i < after; i++) await t.file(i);
+    await t.flush();
+    await t.click(t.button());
+    assert.equal(t.storage.getNextJob(), null);
+    const confirm = t.button();
+    await t.click(confirm);
+    await t.click(confirm);
+    const job = t.storage.getNextJob();
+    assert.equal(job.queueFileIds.length, after);
+    job.uploadedFileIds = Array.from({ length: after }, (_, i) => "uploaded" + i);
+    job.phase = "publish";
+    t.storage.saveJob(job);
+    for (let i = 0; i < 10 && t.storage.getNextJob(); i++) await processNextJobStep(t.tg, t.storage);
+    assert.deepEqual(t.stickers.map(s => s.file_id), job.uploadedFileIds);
+    assert.equal(t.storage.getPack(1, 42).items_count, after);
+    assert.match(t.messages.at(-1).text, /Все эмодзи заменены/);
+    t.db.close();
+  });
+}
+
+test("share links count distinct visitors and voluntary confirmations separately", async () => {
+  const t = setup();
+  await t.click("pack:stats:1");
+  const token = t.messages.at(-1).text.match(/start=pack_(\w+)/)[1];
+  for (const uid of [42, 10, 10, 11]) await t.msg({ text: "/start pack_" + token }, uid);
+  for (const uid of [42, 10, 10]) await t.click("added:" + token, uid);
+  assert.deepEqual(t.storage.packReach(1), { visitors: 2, confirmed: 1 });
+  t.storage.deletePackRecord(1, 42);
+  assert.equal(t.storage.visitPack(token, 15), null);
+  t.db.close();
+});
+
+test("named quick flow preserves the files and chosen title", async () => {
+  const t = setup();
+  await t.file(1);
+  await t.flush();
+  await t.click(t.button().replace("fast_emoji", "name_emoji"));
+  await t.msg({ text: "CXRNER ❄️" });
+  await t.click("emj:publish");
+  assert.equal(t.storage.getNextJob().customTitle, "CXRNER ❄️");
+  assert.equal(t.storage.getNextJob().queueFileIds.length, 1);
+  t.db.close();
+});
+
+test("sticker keywords, automatic and manual emoji tags", () => {
+  const job = { queueFileIds: [JSON.stringify({ name: "12_Snowman.svg" })],
+    uploadedFileIds: ["a"], fallbackEmoji: "🎨" };
+  assert.deepEqual(packInput(job, 0).keywords, ["snowman"]);
+  assert.deepEqual(packInput(job, 0).emoji_list, ["⛄"]);
+  assert.deepEqual(packInput({ ...job, manualTag: true }, 0).emoji_list, ["🎨"]);
+});
+
+test("a skipped replacement never causes deletion of the remaining originals", async () => {
+  const t = setup(4);
+  await t.click("pack:replace:1");
+  await t.file(1);
+  await t.flush();
+  await t.click(t.button());
+  await t.click(t.button());
+  const job = t.storage.getNextJob();
+  job.uploadedFileIds = ["duplicate"];
+  job.phase = "publish";
+  t.storage.saveJob(job);
+  t.tg.replaceStickerInSet = () => true;
+  for (let i = 0; i < 5 && t.storage.getNextJob(); i++) await processNextJobStep(t.tg, t.storage);
+  assert.equal(t.stickers.length, 4);
+  assert.match(t.messages.at(-1).text, /Удаление оставшихся эмодзи остановлено/);
+  t.db.close();
+});

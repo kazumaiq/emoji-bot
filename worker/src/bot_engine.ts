@@ -242,7 +242,9 @@ export class BotEngine {
     const due = this.storage.popDuePendingAlbums(nowMs);
     for (const album of due) {
       try {
-        if (album.kind === "emoji_panel") {
+        if (album.kind === "replace_panel") {
+          await this.replacePanel(album.userId);
+        } else if (album.kind === "emoji_panel") {
           const fsm = this.storage.getFsm(album.userId);
           if (fsm.state !== "emoji:collecting") continue;
           const mid =
@@ -265,6 +267,7 @@ export class BotEngine {
                 needsRepainting: Boolean(fsm.data.needs_repainting),
                 sharpen: fsm.data.sharpen !== false,
                 fallbackEmoji: String(fsm.data.fallback_emoji ?? "✨"),
+                manualTag: fsm.data.manual_tag === true,
                 customTitle:
                   typeof fsm.data.custom_title === "string" ? fsm.data.custom_title : null,
                 isExistingPack: isExisting,
@@ -303,6 +306,7 @@ export class BotEngine {
                 shadow: Boolean(fsm.data.shadow),
                 squareFit: Boolean(fsm.data.square_fit),
                 fallbackEmoji: String(fsm.data.fallback_emoji ?? "🎨"),
+                manualTag: fsm.data.manual_tag === true,
                 customTitle:
                   typeof fsm.data.custom_title === "string" ? fsm.data.custom_title : null,
               }),
@@ -784,6 +788,20 @@ export class BotEngine {
       return;
     }
 
+    const shared = /^\/start(?:@\w+)?\s+pack_([a-f0-9]{32})$/i.exec(text);
+    if (shared) {
+      const pack = this.storage.visitPack(shared[1], uid);
+      await this.tg.sendMessage({
+        chatId: uid,
+        text: pack ? `<b>${escapeHtml(pack.title)}</b> · ${pack.items_count} шт.\nОткрой пак и добавь его в Telegram. По желанию подтверди добавление для статистики автора.` : "Ссылка больше не действует.",
+        replyMarkup: pack ? { inline_keyboard: [
+          [{ text: "Открыть пак", url: packUrl(pack) }],
+          [{ text: "Я добавил пак", callback_data: "added:" + shared[1] }],
+        ] } : undefined,
+      });
+      return;
+    }
+
     const isAdmin = this.adminIds.has(uid);
     const fsmBeforeGate = this.storage.getFsm(uid);
 
@@ -872,6 +890,10 @@ export class BotEngine {
 
     // Media inputs by state
     if (hasMedia) {
+      if (fsm.state === "replace:collect") {
+        await this.collectReplacement(message);
+        return;
+      }
       if (fsm.state === "packs:waiting_thumb") {
         await this.onPackThumbImage(message);
         return;
@@ -956,6 +978,7 @@ export class BotEngine {
   private async cmdStart(message: TgMessage, isStartCmd: boolean): Promise<void> {
     const from = message.from!;
     this.storage.clearFsm(from.id);
+    this.storage.clearQueue("replace", from.id);
     this.storage.clearPendingAlbum(from.id);
     this.storage.deleteMeta(`quick:${from.id}`);
     const user = this.storage.ensureUser(from.id, from.username ?? null, from.first_name ?? "");
@@ -1186,6 +1209,12 @@ export class BotEngine {
       return;
     }
 
+    if (/^added:[a-f0-9]{32}$/.test(data)) {
+      const pack = this.storage.visitPack(data.slice(6), uid, true);
+      await this.tg.answerCallbackQuery(cb.id, !pack ? "Пак недоступен" :
+        pack.user_id === uid ? "Автор не учитывается" : "Спасибо! Твоя отметка учтена один раз.");
+      return;
+    }
     if (data === "sub:check") {
       await this.cbCheckSubscription(cb);
       return;
@@ -1389,7 +1418,7 @@ export class BotEngine {
       if (msg) {
         const prompt = await this.tg.sendMessage({
           chatId: msg.chat.id,
-          text: `<blockquote>${E.EDIT_EMOJI.html()} Отправь один обычный эмодзи-тег (например, ✨, 🔥 или 💎):</blockquote>`,
+          text: `<blockquote>${E.EDIT_EMOJI.html()} Отправь общий тег вместо автотегов для всей пачки (например, ✨, 🔥 или 💎):</blockquote>`,
         });
         this.storage.updateFsmData(uid, { prompt_message_id: prompt.message_id });
       }
@@ -1460,7 +1489,7 @@ export class BotEngine {
       if (msg) {
         const prompt = await this.tg.sendMessage({
           chatId: msg.chat.id,
-          text: `<blockquote>${E.EDIT_EMOJI.html()} Отправь один обычный эмодзи-тег для стикеров (например, 🎨, 🔥 или 😎):</blockquote>`,
+          text: `<blockquote>${E.EDIT_EMOJI.html()} Отправь общий тег вместо автотегов для всей пачки стикеров (например, 🎨, 🔥 или 😎):</blockquote>`,
         });
         this.storage.updateFsmData(uid, { prompt_message_id: prompt.message_id });
       }
@@ -1489,10 +1518,22 @@ export class BotEngine {
       await this.tg.answerCallbackQuery(cb.id);
       return;
     }
+    if (data.startsWith("pack:stats:")) {
+      await this.showPackStats(cb, Number(data.split(":")[2]));
+      return;
+    }
+    if (data.startsWith("pack:replace:") || data.startsWith("replace:")) {
+      await this.replaceAction(cb);
+      return;
+    }
     if (data.startsWith("pack:view:")) {
       const parts = data.split(":");
       const packId = Number(parts[2]);
       const backFilter = parts[3] || "all";
+      if (this.storage.getFsm(uid).state === "replace:collect") {
+        this.storage.clearQueue("replace", uid);
+        this.storage.clearPendingAlbum(uid);
+      }
       const backPage = Number(parts[4] || 0);
       this.storage.clearFsm(uid);
       const pack = this.storage.getPack(packId, uid);
@@ -1723,6 +1764,132 @@ export class BotEngine {
     await this.tg.answerCallbackQuery(cb.id, toast);
   }
 
+  private async showPackStats(cb: TgCallbackQuery, id: number) {
+    const pack = this.storage.getPack(id, cb.from.id);
+    if (!pack) return this.tg.answerCallbackQuery(cb.id, "Пак не найден", true);
+    await this.tg.answerCallbackQuery(cb.id);
+    const me = await this.tg.getMe();
+    const link = `https://t.me/${me.username}?start=pack_${this.storage.packLink(id)}`;
+    const { visitors, confirmed } = this.storage.packReach(id);
+    await this.tg.sendMessage({
+      chatId: cb.from.id,
+      text: [
+        `<b>${escapeHtml(pack.title)}</b> · ${pack.items_count} шт.`,
+        `Уникальных посетителей по ссылке: <b>${visitors}</b>`,
+        `Нажали «Я добавил пак»: <b>${confirmed}</b>`,
+        "",
+        "Поделись этой ссылкой для подсчёта переходов через бота",
+        `<code>${link}</code>`,
+        "",
+        "Telegram не передаёт боту число установок. Отметки добровольные. Прямые ссылки и твои переходы не учитываются.",
+      ].join("\n"),
+      replyMarkup: { inline_keyboard: [
+        [{ text: "Поделиться ссылкой", url: "https://t.me/share/url?url=" + encodeURIComponent(link) }],
+        [{ text: "Открыть @Stickers", url: "https://t.me/Stickers" },
+         { text: "Обновить", callback_data: `pack:stats:${id}` }],
+      ] },
+    });
+  }
+
+  private async replacePanel(uid: number) {
+    const { state, data } = this.storage.getFsm(uid);
+    if (state !== "replace:collect") return;
+    const count = this.storage.countQueue("replace", uid);
+    const rows = [];
+    if (count) rows.push([{ text: `Проверить замену · ${count}`, callback_data: `replace:review:${data.token}` }]);
+    rows.push([{ text: "Отмена", callback_data: `pack:view:${data.target_pack_id}:all:0` }]);
+    await this.tg.sendMessage({
+      chatId: uid,
+      text: `<b>Замена эмодзи · ${escapeHtml(String(data.title))}</b>\n\nЗагружено: ${count} / 200. Пришли один или несколько альбомов. Файлы с номерами расставлю по возрастанию. Ссылка сохранится.\n\nПосле проверки потребуется подтверждение.`,
+      replyMarkup: { inline_keyboard: rows },
+    });
+  }
+
+  private async collectReplacement(message: TgMessage) {
+    const uid = message.from!.id;
+    const file = await this.extractImageFromMessage(message, false);
+    if (this.storage.getFsm(uid).state !== "replace:collect") return;
+    if (!file.fileId || this.storage.countQueue("replace", uid) >= MAX_EMOJI_PACK_ITEMS) {
+      await this.tg.sendMessage({ chatId: uid, text: file.error || "Достигнут лимит 200 эмодзи." });
+      return;
+    }
+    this.storage.appendQueue("replace", uid, file.fileId);
+    this.storage.updateFsmData(uid, { confirm: null, originals: null });
+    this.storage.upsertPendingAlbum({
+      userId: uid, chatId: uid, kind: "replace_panel", fileId: file.fileId,
+      mediaGroupId: message.media_group_id ?? String(message.message_id),
+      flushAt: Date.now() + ALBUM_DEBOUNCE_MS,
+    });
+    await this.scheduleAlarm(ALBUM_DEBOUNCE_MS);
+  }
+
+  private async replaceAction(cb: TgCallbackQuery) {
+    const uid = cb.from.id;
+    const [, action, token] = cb.data!.split(":");
+    const { state, data } = this.storage.getFsm(uid);
+    const id = action === "replace" ? Number(token) : Number(data.target_pack_id);
+    const pack = this.storage.getPack(id, uid);
+    if (!pack || pack.pack_type !== "emoji" || this.storage.hasActiveJobForUser(uid)) {
+      await this.tg.answerCallbackQuery(cb.id, "Пак недоступен или сборка ещё идёт", true);
+      return;
+    }
+    if (action === "replace") {
+      this.storage.clearQueue("replace", uid);
+      this.storage.clearPendingAlbum(uid);
+      this.storage.deleteMeta(`quick:${uid}`);
+      this.storage.setFsmState(uid, "replace:collect", {
+        target_pack_id: id, title: pack.title, token: crypto.randomUUID(),
+      });
+      await this.tg.answerCallbackQuery(cb.id);
+      await this.replacePanel(uid);
+      return;
+    }
+    const files = ordered(this.storage.readQueue("replace", uid));
+    if (state !== "replace:collect" || !files.length || !token ||
+        token !== (action === "review" ? data.token : data.confirm)) {
+      await this.tg.answerCallbackQuery(cb.id, "Очередь изменилась. Проверь замену заново.", true);
+      return;
+    }
+    if (action === "review") {
+      await this.tg.answerCallbackQuery(cb.id);
+      const live = await this.tg.getStickerSet(pack.short_name);
+      const current = this.storage.getFsm(uid);
+      if (current.state !== state || current.data.token !== token ||
+          this.storage.countQueue("replace", uid) !== files.length) return;
+      const originals = live.stickers.map(s => s.file_unique_id);
+      const confirm = crypto.randomUUID();
+      this.storage.updateFsmData(uid, { originals, confirm });
+      const extra = Math.max(0, originals.length - files.length);
+      await this.tg.sendMessage({
+        chatId: uid,
+        text: `<b>${escapeHtml(pack.title)}</b>\nБыло: ${originals.length} · Станет: ${files.length}\n` +
+          (extra ? `Лишние старые эмодзи будут удалены: ${extra}.\n` : "") +
+          "Все старые эмодзи будут заменены. Отменить операцию нельзя. Telegram применяет изменения по одному.",
+        replyMarkup: { inline_keyboard: [
+          [{ text: "Подтвердить замену", callback_data: `replace:confirm:${confirm}`, style: "danger" }],
+          [{ text: "Отмена", callback_data: `pack:view:${id}:all:0` }],
+        ] },
+      });
+      return;
+    }
+    if (action !== "confirm" || !Array.isArray(data.originals)) return;
+    this.storage.clearFsm(uid);
+    this.storage.clearQueue("replace", uid);
+    this.storage.clearPendingAlbum(uid);
+    const user = this.storage.getUser(uid);
+    const job: BuildJob = {
+      id: `replace_${uid}_${Date.now()}`, kind: "emoji", phase: "upload", userId: uid, chatId: uid,
+      targetPackId: id, targetShortName: pack.short_name, targetTitle: pack.title,
+      replaceIds: data.originals, queueFileIds: files, totalItems: files.length,
+      processedCount: 0, uploadedFileIds: [], appendIndex: 0, retries: 0, createdAt: Date.now(),
+      animated: user.animations_enabled, effectKey: user.effect_key, fallbackEmoji: "✨",
+      progressMessageId: null, fitMode: user.default_emoji_fit, sharpen: user.sharpen_enabled,
+    };
+    this.storage.saveJob(job);
+    await this.scheduleAlarm();
+    await this.tg.answerCallbackQuery(cb.id, "Проверяю файлы и обновляю пак");
+  }
+
   // --- Quick action ---
 
   private async cbQuickAction(cb: TgCallbackQuery, action: string): Promise<void> {
@@ -1747,9 +1914,19 @@ export class BotEngine {
         ? parsed.fileIds
         : [parsed.fileId];
 
-    const sticker = action === "fast_sticker" || action === "album_sticker";
+    const sticker = action === "name_sticker" || action === "fast_sticker" || action === "album_sticker";
     if (sticker && allIds.length > MAX_STICKER_PACK_ITEMS) {
       await this.tg.answerCallbackQuery(cb.id, "В стикерпак помещается до 120 файлов", true);
+      return;
+    }
+    if (action === "name_emoji" || action === "name_sticker") {
+      this.storage.deleteMeta(`quick:${uid}`);
+      await this.tg.answerCallbackQuery(cb.id);
+      if (sticker) await this.startStickerSession(cb.message, uid, null, allIds, false);
+      else await this.startEmojiSession(cb.message, uid, null, allIds, false);
+      this.storage.setFsmState(uid, sticker ? "sticker:waiting_title" : "emoji:waiting_title");
+      const prompt = await this.tg.sendMessage({ chatId: uid, text: "Введи название пака до 64 символов. Затем нажми «Опубликовать»." });
+      this.storage.updateFsmData(uid, { prompt_message_id: prompt.message_id });
       return;
     }
     if (action === "fast_emoji" || action === "fast_sticker") {
@@ -2101,7 +2278,7 @@ export class BotEngine {
 
   private async onPuzzleTitle(message: TgMessage, text: string): Promise<void> {
     const uid = message.from!.id;
-    const title = text.trim().slice(0, 64);
+    const title = Array.from(text.trim()).slice(0, 64).join("");
     const { data } = this.storage.getFsm(uid);
     if (typeof data.prompt_message_id === "number") {
       await this.tg.deleteMessage(message.chat.id, data.prompt_message_id);
@@ -2323,6 +2500,7 @@ export class BotEngine {
       needsRepainting: Boolean(data.needs_repainting),
       sharpen: data.sharpen !== false,
       fallbackEmoji: String(data.fallback_emoji ?? "✨"),
+      manualTag: data.manual_tag === true,
       customTitle: typeof data.custom_title === "string" ? data.custom_title : null,
       isExistingPack: isExisting,
     });
@@ -2396,6 +2574,7 @@ export class BotEngine {
           needsRepainting: Boolean(data.needs_repainting),
           sharpen: data.sharpen !== false,
           fallbackEmoji: String(data.fallback_emoji ?? "✨"),
+          manualTag: data.manual_tag === true,
           customTitle: typeof data.custom_title === "string" ? data.custom_title : null,
           isExistingPack: isExisting,
         }),
@@ -2445,7 +2624,7 @@ export class BotEngine {
 
   private async onEmojiTitle(message: TgMessage, text: string): Promise<void> {
     const uid = message.from!.id;
-    const title = text.trim().slice(0, 64);
+    const title = Array.from(text.trim()).slice(0, 64).join("");
     const { data } = this.storage.getFsm(uid);
     if (typeof data.prompt_message_id === "number") {
       await this.tg.deleteMessage(message.chat.id, data.prompt_message_id);
@@ -2470,6 +2649,7 @@ export class BotEngine {
     this.storage.setFsmState(uid, "emoji:collecting", {
       ...data,
       fallback_emoji: tag,
+      manual_tag: true,
       prompt_message_id: null,
     });
     await this.refreshEmojiPanel(message.chat.id, null, uid);
@@ -2529,6 +2709,7 @@ export class BotEngine {
       sharpen: data.sharpen !== false,
       needsRepainting: Boolean(data.needs_repainting),
       fallbackEmoji: String(data.fallback_emoji ?? "✨"),
+      manualTag: data.manual_tag === true,
       customTitle: typeof data.custom_title === "string" ? data.custom_title : null,
       targetPackId: targetPack ? targetPack.id : null,
       targetShortName: targetPack ? targetPack.short_name : null,
@@ -2631,6 +2812,7 @@ export class BotEngine {
       shadow: Boolean(data.shadow),
       squareFit: Boolean(data.square_fit),
       fallbackEmoji: String(data.fallback_emoji ?? "🎨"),
+      manualTag: data.manual_tag === true,
       customTitle: typeof data.custom_title === "string" ? data.custom_title : null,
     });
     const kb = stickerStudioKb({
@@ -2704,6 +2886,7 @@ export class BotEngine {
           shadow: Boolean(data.shadow),
           squareFit: Boolean(data.square_fit),
           fallbackEmoji: String(data.fallback_emoji ?? "🎨"),
+          manualTag: data.manual_tag === true,
           customTitle: typeof data.custom_title === "string" ? data.custom_title : null,
         }),
         stickerStudioKb({
@@ -2752,7 +2935,7 @@ export class BotEngine {
 
   private async onStickerTitle(message: TgMessage, text: string): Promise<void> {
     const uid = message.from!.id;
-    const title = text.trim().slice(0, 64);
+    const title = Array.from(text.trim()).slice(0, 64).join("");
     const { data } = this.storage.getFsm(uid);
     if (typeof data.prompt_message_id === "number") {
       await this.tg.deleteMessage(message.chat.id, data.prompt_message_id);
@@ -2777,6 +2960,7 @@ export class BotEngine {
     this.storage.setFsmState(uid, "sticker:collecting", {
       ...data,
       fallback_emoji: tag,
+      manual_tag: true,
       prompt_message_id: null,
     });
     await this.refreshStickerPanel(message.chat.id, null, uid);
@@ -2837,6 +3021,7 @@ export class BotEngine {
       shadow: Boolean(data.shadow),
       squareFit: Boolean(data.square_fit),
       fallbackEmoji: String(data.fallback_emoji ?? "🎨"),
+      manualTag: data.manual_tag === true,
       customTitle: typeof data.custom_title === "string" ? data.custom_title : null,
       targetPackId: targetPack ? targetPack.id : null,
       targetShortName: targetPack ? targetPack.short_name : null,
@@ -2909,7 +3094,7 @@ export class BotEngine {
 
   private async onBannerTitle(message: TgMessage, text: string): Promise<void> {
     const uid = message.from!.id;
-    const title = text.trim().slice(0, 64);
+    const title = Array.from(text.trim()).slice(0, 64).join("");
     const { data } = this.storage.getFsm(uid);
     if (typeof data.prompt_message_id === "number") {
       await this.tg.deleteMessage(message.chat.id, data.prompt_message_id);

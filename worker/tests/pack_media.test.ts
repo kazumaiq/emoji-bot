@@ -80,6 +80,7 @@ test("forwarded groups and SVG become one ordered mixed pack with one tap", asyn
   assert.equal(uploads[0].asset.bytes, video);
   assert.equal(inspectImageHeader(uploads[1].asset.bytes).width, 100);
   assert.deepEqual(sets[0].stickers.map(s => s.format), ["video", "static", "video"]);
+  assert.deepEqual(sets[0].stickers.map(s => s.emoji_list[0]), ["🎧", "✨", "🎅"]);
   assert.equal(storage.listPacks(42, {}).length, 1);
   db.close();
 });

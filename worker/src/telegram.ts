@@ -515,6 +515,12 @@ export class TelegramClient {
     return this.call<boolean>("createNewStickerSet", payload);
   }
 
+  async replaceStickerInSet(userId: number, name: string, oldSticker: string, sticker: InputSticker) {
+    return this.call<boolean>("replaceStickerInSet", {
+      user_id: userId, name, old_sticker: oldSticker, sticker,
+    });
+  }
+
   async addStickerToSet(params: {
     userId: number;
     name: string;

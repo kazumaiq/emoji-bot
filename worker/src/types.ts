@@ -271,9 +271,10 @@ export interface InputSticker {
   sticker: string;
   format: "static" | "animated" | "video";
   emoji_list: string[];
+  keywords?: string[];
 }
 
-export type PendingAlbumKind = "emoji_panel" | "sticker_panel" | "quick_album";
+export type PendingAlbumKind = "replace_panel" | "emoji_panel" | "sticker_panel" | "quick_album";
 
 export interface PendingAlbum {
   userId: number;
@@ -309,6 +310,8 @@ export interface BuildJob {
   customTitle?: string | null;
   // Emoji / Sticker pack options
   targetPackId?: number | null;
+  manualTag?: boolean;
+  replaceIds?: string[];
   targetShortName?: string | null;
   targetTitle?: string | null;
   needsRepainting?: boolean;

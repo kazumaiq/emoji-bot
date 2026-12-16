@@ -1,3 +1,4 @@
+import { packInput } from "./tags.ts";
 import { checkWebm, source } from "./pack_media.ts";
 /** Batched Durable Object Alarm job runner for Puzzles, Custom Emoji Packs, and Sticker Packs.
  *
@@ -131,6 +132,18 @@ export async function processNextJobStep(
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (job.replaceIds && err instanceof TelegramApiError && err.retryAfter && job.retries < 5) {
+      job.retries++;
+      storage.saveJob(job);
+      return (err.retryAfter + 1) * 1000;
+    }
+    if (job.replaceIds && job.shortName && job.targetPackId) {
+      try {
+        const live = await tg.getStickerSet(job.shortName);
+        const ids = live.stickers.flatMap(s => s.custom_emoji_id ? [s.custom_emoji_id] : []);
+        storage.updatePackItems(job.targetPackId, live.stickers.length, ids);
+      } catch { /* The next editor refresh also synchronizes the live set. */ }
+    }
     console.error(`Job ${job.id} (${job.kind}/${job.phase}) failed:`, err);
     await failJob(
       tg,
@@ -138,6 +151,8 @@ export async function processNextJobStep(
       job,
       job.kind === "broadcast"
         ? `Рассылка прервана ошибкой: <code>${escapeHtml(msg)}</code>`
+        : job.replaceIds
+          ? `Замена остановлена. Выполнено операций: ${job.appendIndex}. Проверь состав пака. <code>${escapeHtml(msg)}</code>`
         : `Не удалось завершить сборку: <code>${escapeHtml(msg)}</code>\nПопробуй повторить или уменьшить размер.`,
     );
   }
@@ -346,6 +361,41 @@ async function uploadPackItem(tg: TelegramClient, job: BuildJob, value: string, 
   }
 }
 
+// Only remove excess originals after every new item is in place.
+// Use stable unique IDs for comparison and fresh file IDs for Telegram calls.
+async function replaceBatch(tg: TelegramClient, storage: BotStorage, job: BuildJob) {
+  const name = job.shortName!;
+  const old = job.replaceIds!;
+  const count = job.uploadedFileIds.length;
+  const limit = Math.max(old.length, count);
+  // Start deletions in a fresh alarm so we can verify Telegram actually changed the prefix.
+  const end = Math.min(limit, job.appendIndex + APPEND_BATCH, job.appendIndex < count ? count : limit);
+  const live = await tg.getStickerSet(name);
+  const expected = Math.max(old.length, Math.min(job.appendIndex, count)) - Math.max(0, job.appendIndex - count);
+  if (live.stickers.length !== expected) throw Error("Состав пака изменился во время замены");
+  if (job.appendIndex >= count && live.stickers.slice(0, count).some(s => old.includes(s.file_unique_id))) {
+    throw Error("Telegram не заменил все позиции. Удаление оставшихся эмодзи остановлено");
+  }
+  for (let i = job.appendIndex; i < end; i++) {
+    const index = i < count ? i : old.length - 1 - (i - count);
+    const current = live.stickers[index];
+    if (index < old.length && current?.file_unique_id !== old[index]) {
+      throw Error("Порядок исходных эмодзи изменился");
+    }
+    if (i >= count) {
+      await tg.deleteStickerFromSet(current.file_id);
+    } else if (i >= old.length) {
+      await tg.addStickerToSet({ userId: job.userId, name, sticker: packInput(job, i) });
+    } else {
+      await tg.replaceStickerInSet(job.userId, name, current.file_id, packInput(job, i));
+    }
+    job.appendIndex = i + 1;
+    storage.saveJob(job);
+  }
+  if (end === limit) job.phase = "finalize";
+  storage.saveJob(job);
+}
+
 async function stepEmojiJob(
   tg: TelegramClient,
   storage: BotStorage,
@@ -360,7 +410,7 @@ async function stepEmojiJob(
 
     for (let i = startIdx; i < endIdx; i++) {
       const uploaded = await uploadPackItem(tg, job, fileIds[i], i);
-      job.uploadedFileIds.push(uploaded.file_id);
+      job.uploadedFileIds[i] = uploaded.file_id;
     }
 
     job.processedCount = endIdx;
@@ -383,16 +433,28 @@ async function stepEmojiJob(
     const me = await tg.getMe();
     if (!me.username) throw new Error("Bot must have a username");
 
+    if (job.replaceIds) {
+      const pack = storage.getPack(job.targetPackId!, job.userId);
+      if (!pack || pack.pack_type !== "emoji" || pack.short_name !== job.targetShortName)
+        throw Error("Не удалось проверить владельца пака");
+      const live = await tg.getStickerSet(pack.short_name);
+      if (live.stickers.length !== job.replaceIds.length ||
+          live.stickers.some((item, i) => item.file_unique_id !== job.replaceIds![i])) {
+        throw Error("Состав пака изменился после подтверждения. Проверь пак и повтори замену");
+      }
+      if (new Set(job.uploadedFileIds).size !== total) throw Error("В пачке есть дубликаты");
+      job.packTitle = live.title;
+      job.shortName = pack.short_name;
+      job.phase = "append";
+      storage.saveJob(job);
+      return;
+    }
     if (!job.targetPackId || !job.targetShortName) {
       const shortName = generatePackShortName("emj", me.username);
       const title = (job.customTitle || `Эмодзи by @${me.username}`).slice(0, 64);
       const firstBatch: InputSticker[] = job.uploadedFileIds
         .slice(0, MAX_INITIAL_STICKERS)
-        .map((fid, i) => ({
-          sticker: fid,
-          format: source(fileIds[i]).video ? "video" : "static",
-          emoji_list: [job.fallbackEmoji],
-        }));
+        .map((_, i) => packInput(job, i));
 
       await tg.createNewStickerSet({
         userId: job.userId,
@@ -419,16 +481,16 @@ async function stepEmojiJob(
 
   if (job.phase === "append") {
     if (!job.shortName) throw new Error("Missing pack short_name");
+    if (job.replaceIds) {
+      await replaceBatch(tg, storage, job);
+      return;
+    }
     const endIdx = Math.min(job.uploadedFileIds.length, job.appendIndex + APPEND_BATCH);
     for (let i = job.appendIndex; i < endIdx; i++) {
       await tg.addStickerToSet({
         userId: job.userId,
         name: job.shortName,
-        sticker: {
-          sticker: job.uploadedFileIds[i],
-          format: source(fileIds[i]).video ? "video" : "static",
-          emoji_list: [job.fallbackEmoji],
-        },
+        sticker: packInput(job, i),
       });
     }
     job.appendIndex = endIdx;
@@ -445,6 +507,10 @@ async function stepEmojiJob(
   const allIds = set.stickers
     .map((s) => s.custom_emoji_id)
     .filter((id): id is string => Boolean(id));
+  if (job.replaceIds && set.stickers.some(s => job.replaceIds!.includes(s.file_unique_id))) {
+    throw Error("В паке остались исходные эмодзи. Проверь пачку на повторы");
+  }
+  if (job.replaceIds && allIds.length !== total) throw Error("Telegram вернул другое число эмодзи");
   const newIds = allIds.slice(-total);
 
   const createdNew = !job.targetPackId;
@@ -473,7 +539,7 @@ async function stepEmojiJob(
 
   await tg.sendMessage({
     chatId: job.chatId,
-    text: emojiDoneCaption(pack, newIds, job.fallbackEmoji, createdNew),
+    text: emojiDoneCaption(pack, newIds, job.fallbackEmoji, createdNew, !!job.replaceIds),
     replyMarkup: emojiDoneKb(pack),
     messageEffectId: getEffectId(job.effectKey),
   });
@@ -493,7 +559,7 @@ async function stepStickerJob(
 
     for (let i = startIdx; i < endIdx; i++) {
       const uploaded = await uploadPackItem(tg, job, fileIds[i], i);
-      job.uploadedFileIds.push(uploaded.file_id);
+      job.uploadedFileIds[i] = uploaded.file_id;
     }
 
     job.processedCount = endIdx;
@@ -521,11 +587,7 @@ async function stepStickerJob(
       const title = (job.customTitle || `Стикеры by @${me.username}`).slice(0, 64);
       const firstBatch: InputSticker[] = job.uploadedFileIds
         .slice(0, MAX_INITIAL_STICKERS)
-        .map((fid, i) => ({
-          sticker: fid,
-          format: source(fileIds[i]).video ? "video" : "static",
-          emoji_list: [job.fallbackEmoji],
-        }));
+        .map((_, i) => packInput(job, i));
 
       await tg.createNewStickerSet({
         userId: job.userId,
@@ -556,11 +618,7 @@ async function stepStickerJob(
       await tg.addStickerToSet({
         userId: job.userId,
         name: job.shortName,
-        sticker: {
-          sticker: job.uploadedFileIds[i],
-          format: source(fileIds[i]).video ? "video" : "static",
-          emoji_list: [job.fallbackEmoji],
-        },
+        sticker: packInput(job, i),
       });
     }
     job.appendIndex = endIdx;

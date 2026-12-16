@@ -73,6 +73,14 @@ export class BotStorage {
 
       CREATE INDEX IF NOT EXISTS idx_packs_user_type ON packs(user_id, pack_type, id DESC);
 
+      CREATE TABLE IF NOT EXISTS pack_links (
+        pack_id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE
+      );
+      CREATE TABLE IF NOT EXISTS pack_visits (
+        pack_id INTEGER NOT NULL, visitor INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (pack_id, visitor)
+      );
+
       CREATE TABLE IF NOT EXISTS banner_cache (
         banner_key TEXT PRIMARY KEY,
         file_id TEXT NOT NULL
@@ -498,7 +506,33 @@ export class BotStorage {
     );
   }
 
+  packLink(packId: number): string {
+    this.sql.exec("INSERT OR IGNORE INTO pack_links VALUES (?, ?)", packId,
+      crypto.randomUUID().replaceAll("-", ""));
+    return String(this.sql.exec("SELECT token FROM pack_links WHERE pack_id = ?", packId).toArray()[0].token);
+  }
+
+  visitPack(token: string, visitor: number, confirm = false): PackRecord | null {
+    const row = this.sql.exec("SELECT pack_id FROM pack_links WHERE token = ?", token).toArray()[0];
+    const pack = row ? this.getPack(Number(row.pack_id)) : null;
+    if (!pack || pack.user_id === visitor) return pack;
+    this.sql.exec(
+      `INSERT INTO pack_visits VALUES (?, ?, ?) ON CONFLICT(pack_id, visitor)
+       DO UPDATE SET confirmed = MAX(confirmed, excluded.confirmed)`, pack.id, visitor, Number(confirm));
+    return pack;
+  }
+
+  packReach(packId: number) {
+    const row = this.sql.exec(
+      "SELECT COUNT(*) AS visitors, SUM(confirmed) AS confirmed FROM pack_visits WHERE pack_id = ?", packId,
+    ).toArray()[0];
+    return { visitors: Number(row.visitors), confirmed: Number(row.confirmed ?? 0) };
+  }
+
   deletePackRecord(packId: number, userId: number): void {
+    if (!this.getPack(packId, userId)) return;
+    this.sql.exec("DELETE FROM pack_links WHERE pack_id = ?", packId);
+    this.sql.exec("DELETE FROM pack_visits WHERE pack_id = ?", packId);
     this.sql.exec("DELETE FROM packs WHERE id = ? AND user_id = ?", packId, userId);
   }
 
