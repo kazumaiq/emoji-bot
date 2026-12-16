@@ -316,6 +316,8 @@ export class EmojiBotContainer extends DurableObject<Env> {
       candidates.push(Date.now() + nextJobDelay);
     }
     if (candidates.length > 0) {
+      const pending = await this.ctx.storage.getAlarm();
+      if (pending !== null && pending > Date.now()) candidates.push(pending);
       await this.ctx.storage.setAlarm(Math.min(...candidates));
     }
   }

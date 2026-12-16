@@ -62,8 +62,8 @@ export class TelegramClient {
         return json.result as T;
       }
       const retryAfter = json.parameters?.retry_after;
-      if (resp.status === 429 && retryAfter && attempt < retries) {
-        const waitMs = Math.min((retryAfter + 0.35) * 1000, 15_000);
+      if (resp.status === 429 && retryAfter && retryAfter <= 2 && attempt < retries) {
+        const waitMs = (retryAfter + 0.35) * 1000;
         await new Promise((r) => setTimeout(r, waitMs));
         continue;
       }
@@ -107,8 +107,8 @@ export class TelegramClient {
         return json.result as T;
       }
       const retryAfter = json.parameters?.retry_after;
-      if (resp.status === 429 && retryAfter && attempt < retries) {
-        const waitMs = Math.min((retryAfter + 0.35) * 1000, 15_000);
+      if (resp.status === 429 && retryAfter && retryAfter <= 2 && attempt < retries) {
+        const waitMs = (retryAfter + 0.35) * 1000;
         await new Promise((r) => setTimeout(r, waitMs));
         continue;
       }
@@ -501,9 +501,21 @@ export class TelegramClient {
     name: string;
     title: string;
     stickers: InputSticker[];
+    attachments?: Record<string, BinaryUpload>;
     stickerType: "regular" | "custom_emoji";
     needsRepainting?: boolean;
   }): Promise<boolean> {
+    if (params.attachments) {
+      return this.callMultipart<boolean>("createNewStickerSet", {
+        ...params.attachments,
+        user_id: String(params.userId),
+        name: params.name,
+        title: params.title,
+        stickers: JSON.stringify(params.stickers),
+        sticker_type: params.stickerType,
+        ...(params.needsRepainting ? { needs_repainting: "true" } : {}),
+      }, 0);
+    }
     const payload: Record<string, unknown> = {
       user_id: params.userId,
       name: params.name,

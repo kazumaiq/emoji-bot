@@ -1,3 +1,4 @@
+import { TelegramClient, TelegramApiError } from "../src/telegram.ts";
 import { zipSync } from "fflate";
 import { unpackTgs } from "../src/tgs_zip.ts";
 import { gzipSync } from "node:zlib";
@@ -243,7 +244,14 @@ for (const mode of ["quick", "append", "replace", "stickers"]) {
       uploads.push({ asset, format });
       return { file_id: "zip" + uploads.length };
     };
-    t.tg.createNewStickerSet = () => true;
+    t.tg.createNewStickerSet = set => {
+      assert.equal(uploads.length, 0);
+      for (const input of set.stickers) {
+        assert.match(input.sticker, /^attach:\/\/tgs_/);
+        uploads.push({ asset: set.attachments[input.sticker.slice(9)], format: input.format });
+      }
+      return true;
+    };
     if (mode === "append") await t.click("emj:use:1");
     if (mode === "replace") await t.click("pack:replace:1");
     if (mode === "stickers") await t.click("stk:new");
@@ -264,3 +272,103 @@ for (const mode of ["quick", "append", "replace", "stickers"]) {
     t.db.close();
   });
 }
+
+test("429 at file 11 waits for retry_after across alarm wakes and keeps ten uploads", async () => {
+  const t = setup(0);
+  const bytes = tgs();
+  const calls = [], notices = [];
+  t.tg.downloadFile = () => bytes;
+  t.tg.uploadStickerFile = (_, asset) => {
+    calls.push(asset.filename);
+    if (calls.length === 11) throw new TelegramApiError("uploadStickerFile", 429, "Too Many Requests", 198);
+    return { file_id: asset.filename };
+  };
+  t.tg.editMessageText = msg => notices.push(msg.text);
+  let published;
+  t.tg.createNewStickerSet = data => { published = data.stickers; };
+  for (let i = 1; i <= 20; i++) {
+    await t.msg({ document: { file_id: String(i), file_name: i + "_Bass.tgs" }, media_group_id: "a" });
+  }
+  await t.flush();
+  await t.click(t.button());
+  for (let i = 0; i < 3; i++) await processNextJobStep(t.tg, t.storage);
+  const delay = await processNextJobStep(t.tg, t.storage);
+  assert.ok(delay >= 198000 && delay <= 199000);
+  assert.match(notices.at(-1), /10\/20.*автоматически/);
+  const saved = t.storage.getNextJob();
+  assert.equal(saved.processedCount, 10);
+  assert.equal(saved.uploadedFileIds.length, 10);
+  await processNextJobStep(t.tg, t.storage);
+  assert.equal(calls.length, 11);
+  const other = { ...saved, id: "other", userId: 55, resumeAt: undefined };
+  t.storage.saveJob(other);
+  assert.equal(t.storage.getNextJob().id, "other");
+  t.storage.deleteJob("other");
+  saved.resumeAt = Date.now() - 1;
+  t.storage.saveJob(saved);
+  for (let i = 0; i < 10 && t.storage.getNextJob(); i++) await processNextJobStep(t.tg, t.storage);
+  assert.equal(calls.length, 21);
+  assert.equal(calls[11], "emoji_011.tgs");
+  assert.equal(new Set(published.map(s => s.sticker)).size, 20);
+  t.db.close();
+});
+
+test("ZIP uses a single multipart request and retries a throttled publish", async () => {
+  const t = setup(0);
+  const archive = zipSync(Object.fromEntries(Array.from({length: 20}, (_, i) => [i + ".tgs", tgs({ op: 80 + i })])));
+  t.tg.downloadFile = () => archive;
+  const client = new TelegramClient("test");
+  t.tg.createNewStickerSet = client.createNewStickerSet.bind(client);
+  const requests = [];
+  client.callMultipart = (method, fields) => {
+    requests.push({method, fields});
+    if (requests.length === 1) throw new TelegramApiError(method, 429, "retry after 198");
+    return true;
+  };
+  await t.msg({document: { file_id: "archive", file_name: "Pack.zip" }});
+  await t.flush();
+  await t.click(t.button());
+  for (let i = 0; i < 10 && !requests.length; i++) await processNextJobStep(t.tg, t.storage);
+  assert.equal(requests.length, 1);
+  const job = t.storage.getNextJob();
+  assert.equal(job.phase, "publish");
+  assert.ok(job.resumeAt > Date.now() + 197000);
+  job.resumeAt = 0;
+  t.storage.saveJob(job);
+  await processNextJobStep(t.tg, t.storage);
+  assert.equal(t.storage.getNextJob().phase, "finalize");
+  assert.equal(requests.length, 2);
+  const {method, fields} = requests[1];
+  assert.equal(method, "createNewStickerSet");
+  const items = JSON.parse(fields.stickers);
+  assert.equal(items.length, 20);
+  for (const [i, item] of items.entries()) {
+    assert.equal(item.sticker, "attach://tgs_" + i);
+    assert.equal(item.format, "animated");
+    assert.equal(Buffer.compare(fields["tgs_" + i].bytes, tgs({ op: 80 + i })), 0);
+  }
+  t.db.close();
+});
+
+test("429 during append resumes at the first outstanding position", async () => {
+  const t = setup(1);
+  const bytes = tgs();
+  t.tg.downloadFile = () => bytes;
+  t.tg.uploadStickerFile = (_, asset) => ({file_id: asset.filename});
+  const calls = [];
+  t.tg.addStickerToSet = ({sticker}) => {
+    calls.push(sticker.sticker);
+    if (calls.length === 2) throw new TelegramApiError("addStickerToSet", 429, "retry after 60");
+  };
+  await t.click("emj:use:1");
+  for (let i = 0; i < 3; i++) await t.msg({document: {file_id: String(i), file_name: i+".tgs"}});
+  await t.click("emj:publish");
+  for (let i = 0; i < 3; i++) await processNextJobStep(t.tg, t.storage);
+  const job = t.storage.getNextJob();
+  assert.equal(job.appendIndex, 1);
+  job.resumeAt = 0;
+  t.storage.saveJob(job);
+  await processNextJobStep(t.tg, t.storage);
+  assert.deepEqual(calls, ["emoji_001.tgs", "emoji_002.tgs", "emoji_002.tgs", "emoji_003.tgs"]);
+  t.db.close();
+});

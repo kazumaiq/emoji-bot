@@ -780,17 +780,27 @@ export class BotStorage {
       .exec("SELECT job_json FROM jobs ORDER BY created_at ASC")
       .toArray();
     if (rows.length === 0) return null;
+    const now = Date.now();
+    let sleeping: BuildJob | null = null;
     let fallbackBroadcast: BuildJob | null = null;
     for (const row of rows) {
       try {
         const job = JSON.parse(String(row.job_json)) as BuildJob;
+        if (job.resumeAt && job.resumeAt > now) {
+          if (!sleeping || job.resumeAt < sleeping.resumeAt!) sleeping = job;
+          continue;
+        }
         if (job.kind !== "broadcast") return job;
         if (!fallbackBroadcast) fallbackBroadcast = job;
       } catch {
         // ignore corrupted row
       }
     }
-    return fallbackBroadcast;
+    return fallbackBroadcast ?? sleeping;
+  }
+
+  hasJob(id: string): boolean {
+    return this.sql.exec("SELECT 1 FROM jobs WHERE id = ?", id).toArray().length > 0;
   }
 
   hasActiveJobForUser(userId: number): boolean {

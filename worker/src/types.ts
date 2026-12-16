@@ -332,6 +332,7 @@ export interface BuildJob {
   packTitle?: string;
   appendIndex: number;
   retries: number;
+  resumeAt?: number;
   createdAt: number;
   // Admin broadcast state
   broadcastFromChatId?: number;

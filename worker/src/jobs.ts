@@ -17,7 +17,7 @@ import {
 } from "./image_engine.ts";
 import { emojiDoneKb, puzzleDoneKb, stickerDoneKb } from "./keyboards.ts";
 import type { BotStorage } from "./storage.ts";
-import { TelegramApiError, type TelegramClient } from "./telegram.ts";
+import { TelegramApiError, type BinaryUpload, type TelegramClient } from "./telegram.ts";
 import {
   buildPuzzleHtml,
   emojiDoneCaption,
@@ -121,6 +121,10 @@ export async function processNextJobStep(
 ): Promise<number | null> {
   const job = storage.getNextJob();
   if (!job) return null;
+  // Other uploads and incoming albums can wake the shared alarm early.
+  const wait = (job.resumeAt ?? 0) - Date.now();
+  if (wait > 0) return wait;
+  delete job.resumeAt;
 
   try {
     if (job.kind === "puzzle") {
@@ -134,10 +138,23 @@ export async function processNextJobStep(
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (job.replaceIds && err instanceof TelegramApiError && err.retryAfter && job.retries < 5) {
-      job.retries++;
-      storage.saveJob(job);
-      return (err.retryAfter + 1) * 1000;
+    if (job.kind !== "broadcast" && err instanceof TelegramApiError && err.statusCode === 429) {
+      // Never resurrect a completed pack when only its final notification failed.
+      if (storage.hasJob(job.id)) {
+        const seconds = Math.max(1, err.retryAfter || Number(/retry after (\d+)/i.exec(err.description)?.[1]) || 60) + 1;
+        job.resumeAt = Date.now() + seconds * 1000;
+        job.retries++;
+        storage.saveJob(job);
+        const stage = job.phase === "append" ? `Обработано позиций: ${job.appendIndex}` :
+          `Подготовлено: ${job.processedCount}/${job.totalItems}`;
+        const label = `Telegram ограничил частоту запросов. ${stage}. Продолжу автоматически через ${seconds} с. Повторно отправлять файлы не нужно.`;
+        if (job.progressMessageId) await updateProgress(tg, job, label);
+        else {
+          try { await tg.sendMessage({ chatId: job.chatId, text: label }); }
+          catch { /* The saved alarm is independent of status messages. */ }
+        }
+      }
+      return nextDelay(storage);
     }
     if (job.replaceIds && job.shortName && job.targetPackId) {
       try {
@@ -159,8 +176,14 @@ export async function processNextJobStep(
     );
   }
 
+  return nextDelay(storage);
+}
+
+function nextDelay(storage: BotStorage): number | null {
   const nextJob = storage.getNextJob();
   if (!nextJob) return null;
+  const delay = (nextJob.resumeAt ?? 0) - Date.now();
+  if (delay > 0) return delay;
   return nextJob.kind === "broadcast" ? BROADCAST_SLICE_DELAY_MS : 25;
 }
 
@@ -207,8 +230,9 @@ async function stepPuzzleJob(
     for (let i = startIdx; i < endIdx; i++) indices.push(i);
 
     const seamMode = normalizeSeamMode(job.seamMode);
-    const uploaded = await Promise.all(
+    const uploaded = await Promise.allSettled(
       indices.map(async (tileIdx) => {
+        if (job.uploadedFileIds[tileIdx]) return job.uploadedFileIds[tileIdx];
         const asset = await slicePuzzleTile(mosaic, cols, rows, tileIdx, seamMode);
         const res = await tg.uploadStickerFile(
           job.userId,
@@ -223,7 +247,11 @@ async function stepPuzzleJob(
       }),
     );
 
-    job.uploadedFileIds.push(...uploaded);
+    for (const [i, result] of uploaded.entries()) {
+      if (result.status === "fulfilled") job.uploadedFileIds[startIdx + i] = result.value;
+    }
+    const failed = uploaded.find(r => r.status === "rejected");
+    if (failed) throw failed.reason;
     job.processedCount = endIdx;
 
     if (endIdx < total) {
@@ -283,8 +311,9 @@ async function stepPuzzleJob(
           emoji_list: [job.fallbackEmoji],
         },
       });
+      job.appendIndex = i + 1;
+      storage.saveJob(job);
     }
-    job.appendIndex = endIdx;
     if (endIdx >= job.uploadedFileIds.length) {
       job.phase = "finalize";
     }
@@ -334,6 +363,21 @@ async function stepPuzzleJob(
   });
 }
 
+async function zipAttachments(tg: TelegramClient, job: BuildJob) {
+  if (!job.uploadedFileIds.some(id => id.startsWith("attach://"))) return undefined;
+  const attachments: Record<string, BinaryUpload> = {};
+  for (const [i, id] of job.uploadedFileIds.entries()) {
+    if (!id.startsWith("attach://")) continue;
+    const item = source(job.queueFileIds![i]);
+    const entry = (await zipEntries(tg, item.id))[item.zipIndex!];
+    if (!entry) throw Error("Файл не найден в ZIP");
+    attachments[id.slice("attach://".length)] = {
+      bytes: entry.bytes, filename: `item_${i}.tgs`, contentType: "application/x-tgsticker",
+    };
+  }
+  return attachments;
+}
+
 async function uploadPackItem(tg: TelegramClient, job: BuildJob, value: string, index: number) {
   const item = source(value);
   const emoji = job.kind === "emoji";
@@ -345,6 +389,13 @@ async function uploadPackItem(tg: TelegramClient, job: BuildJob, value: string, 
     if (!raw) throw Error("Файл не найден в ZIP");
     if (item.tgs) {
       await checkTgs(raw);
+      // Validate in bounded batches, then attach a single ZIP's files directly to
+      // createNewStickerSet. Keep only references in SQLite between alarm slices.
+      if (item.zipIndex !== undefined && !job.targetPackId && !job.replaceIds &&
+          job.totalItems <= MAX_INITIAL_STICKERS &&
+          job.queueFileIds!.every(value => source(value).id === item.id)) {
+        return { file_id: "attach://tgs_" + index };
+      }
       return await tg.uploadStickerFile(job.userId, {
         bytes: raw, filename: stem + ".tgs", contentType: "application/x-tgsticker",
       }, "animated");
@@ -367,6 +418,7 @@ async function uploadPackItem(tg: TelegramClient, job: BuildJob, value: string, 
       bytes: asset.data, filename: asset.filename, contentType: "image/" + asset.mimeExt,
     }, "static");
   } catch (error) {
+    if (error instanceof TelegramApiError && error.statusCode === 429) throw error;
     throw Error((item.name || "Файл №" + (index + 1)) + ": " +
       (error instanceof Error ? error.message : String(error)));
   }
@@ -422,6 +474,8 @@ async function stepEmojiJob(
     for (let i = startIdx; i < endIdx; i++) {
       const uploaded = await uploadPackItem(tg, job, fileIds[i], i);
       job.uploadedFileIds[i] = uploaded.file_id;
+      job.processedCount = i + 1;
+      storage.saveJob(job);
     }
 
     job.processedCount = endIdx;
@@ -429,7 +483,7 @@ async function stepEmojiJob(
       job.phase = "upload";
       storage.saveJob(job);
       if (job.animated) {
-        await updateProgress(tg, job, "Загружаю эмодзи", endIdx, total);
+        await updateProgress(tg, job, "Готовлю эмодзи", endIdx, total);
       }
       return;
     }
@@ -468,6 +522,7 @@ async function stepEmojiJob(
         .map((_, i) => packInput(job, i));
 
       await tg.createNewStickerSet({
+        attachments: await zipAttachments(tg, job),
         userId: job.userId,
         name: shortName,
         title,
@@ -503,8 +558,9 @@ async function stepEmojiJob(
         name: job.shortName,
         sticker: packInput(job, i),
       });
+      job.appendIndex = i + 1;
+      storage.saveJob(job);
     }
-    job.appendIndex = endIdx;
     if (endIdx >= job.uploadedFileIds.length) {
       job.phase = "finalize";
     }
@@ -571,6 +627,8 @@ async function stepStickerJob(
     for (let i = startIdx; i < endIdx; i++) {
       const uploaded = await uploadPackItem(tg, job, fileIds[i], i);
       job.uploadedFileIds[i] = uploaded.file_id;
+      job.processedCount = i + 1;
+      storage.saveJob(job);
     }
 
     job.processedCount = endIdx;
@@ -578,7 +636,7 @@ async function stepStickerJob(
       job.phase = "upload";
       storage.saveJob(job);
       if (job.animated) {
-        await updateProgress(tg, job, "Загружаю стикеры", endIdx, total);
+        await updateProgress(tg, job, "Готовлю стикеры", endIdx, total);
       }
       return;
     }
@@ -601,6 +659,7 @@ async function stepStickerJob(
         .map((_, i) => packInput(job, i));
 
       await tg.createNewStickerSet({
+        attachments: await zipAttachments(tg, job),
         userId: job.userId,
         name: shortName,
         title,
@@ -631,8 +690,9 @@ async function stepStickerJob(
         name: job.shortName,
         sticker: packInput(job, i),
       });
+      job.appendIndex = i + 1;
+      storage.saveJob(job);
     }
-    job.appendIndex = endIdx;
     if (endIdx >= job.uploadedFileIds.length) {
       job.phase = "finalize";
     }
