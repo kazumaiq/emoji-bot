@@ -126,11 +126,11 @@ export function quickImageKb(): InlineKeyboardMarkup {
   };
 }
 
-export function quickAlbumKb(count: number, token?: string, puzzle = true): InlineKeyboardMarkup {
+export function quickAlbumKb(count: number, token?: string, puzzle = true, tgs = false): InlineKeyboardMarkup {
   const action = (name: string) => "quick:" + name + (token ? ":" + token : "");
   const rows: InlineKeyboardMarkup["inline_keyboard"] = [];
   if (token) {
-    rows.push([btn("Собрать эмодзи · 100×100", { callbackData: action("fast_emoji"), style: "success" })]);
+    rows.push([btn(tgs ? "Собрать эмодзи" : "Собрать эмодзи · 100×100", { callbackData: action("fast_emoji"), style: "success" })]);
     if (count <= 120) rows.push([btn("Собрать стикеры · 512 px", { callbackData: action("fast_sticker"), style: "success" })]);
   }
   rows.push([

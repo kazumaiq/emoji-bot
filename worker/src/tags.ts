@@ -22,7 +22,7 @@ export function packInput(job: BuildJob, i: number): InputSticker {
   const tag = job.manualTag ? job.fallbackEmoji : (item.emoji || match?.[1] || job.fallbackEmoji);
   return {
     sticker: job.uploadedFileIds[i],
-    format: item.video ? "video" : "static",
+    format: item.tgs ? "animated" : item.video ? "video" : "static",
     emoji_list: [tag],
     ...(keywords.length ? { keywords } : {}),
   };

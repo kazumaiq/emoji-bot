@@ -72,7 +72,7 @@ export function mainMenuCaption(user: UserProfile, brandName: string): string {
     `${E.STICKER.html()} Стикеров сделано: <b>${user.stickers_count}</b>\n` +
     `${E.CALENDAR.html()} В боте с: <b>${joined}</b>` +
     `</blockquote>\n` +
-    `<i>${E.IDEA.html()} Совет: можешь просто кинуть PNG или фото прямо сюда — я сам предложу режим.</i>`
+    `<i>${E.IDEA.html()} Совет: можешь просто кинуть TGS, WebM, PNG или фото прямо сюда — я сам предложу режим.</i>`
   );
 }
 
@@ -176,7 +176,7 @@ export function puzzleConfigCaption(params: {
     `${E.QUALITY_AUTO.html()} Авто-рекомендация: <code>${recTxt}</code> (исходник ${info.width}×${info.height})\n` +
     `${E.CROP.html()} Кадрирование: <b>${fitLabel}</b>\n` +
     `${E.SHAPES.html()} Режим швов: <b>${seamLabel}</b>\n` +
-    `${E.BRIGHTNESS.html()} Чёткость 100×100: <b>${sharpLabel}</b>` +
+    `${E.BRIGHTNESS.html()} Чёткость картинок 100×100: <b>${sharpLabel}</b>` +
     `${titleRow}` +
     `</blockquote>` +
     `${warn}\n` +
@@ -234,16 +234,16 @@ export function emojiStudioCaption(params: {
     : `\n${E.PIPETTE.html()} Цвет: <b>${adaptLabel}</b>`;
 
   return (
-    `${E.SMILE_SPARKLE.html()} <b>Студия Премиум Эмодзи (100×100 · Lossless)</b>\n\n` +
+    `${E.SMILE_SPARKLE.html()} <b>Студия Премиум Эмодзи</b>\n\n` +
     `<blockquote>` +
     `${E.FOLDER.html()} Пак: <b>${packLabel}</b>\n` +
     `${E.CARDS_STACK.html()} Загружено в очередь: <b>${params.queuedCount}</b> шт.\n` +
     `${E.CROP.html()} Кадрирование: <b>${fitLabel}</b>\n` +
-    `${E.BRIGHTNESS.html()} Чёткость 100×100: <b>${sharpLabel}</b>` +
+    `${E.BRIGHTNESS.html()} Чёткость картинок 100×100: <b>${sharpLabel}</b>` +
     `${repaintRow}\n` +
     `${E.TAG.html()} ${params.manualTag ? "Общий тег" : "Автотеги · запасной тег"}: <b>${escapeHtml(params.fallbackEmoji)}</b>` +
     `</blockquote>\n` +
-    `${E.UPLOAD.html()} Отправляй <b>WebM 100×100, SVG, PNG, WebP, JPG</b>, фото или стикеры, ` +
+    `${E.UPLOAD.html()} Отправляй <b>TGS 512×512, WebM 100×100, SVG, PNG, WebP, JPG</b>, фото или стикеры, ` +
     `а затем нажми <b>Опубликовать</b>.`
   );
 }
@@ -301,7 +301,7 @@ export function stickerStudioCaption(params: {
     `${E.FULLSCREEN.html()} Квадрат 512×512: <b>${params.squareFit ? "Вкл" : "По пропорциям"}</b>\n` +
     `${E.TAG.html()} ${params.manualTag ? "Общий тег" : "Автотеги · запасной тег"}: <b>${escapeHtml(params.fallbackEmoji)}</b>` +
     `</blockquote>\n` +
-    `${E.UPLOAD.html()} Отправляй WebM (512 px по длинной стороне), SVG, PNG, WebP, JPG, фото или стикеры (можно пачкой), ` +
+    `${E.UPLOAD.html()} Отправляй TGS 512×512, WebM (512 px по длинной стороне), SVG, PNG, WebP, JPG, фото или стикеры (можно пачкой), ` +
     `а затем нажми <b>Опубликовать</b>.`
   );
 }
@@ -418,7 +418,7 @@ export function infoCaption(brandName: string): string {
     `с компенсацией строк iPhone/iOS и <i>edge-smearing</i>.\n` +
     `${E.TEXT_SPARKLE.html()} <b>Текстовые эмодзи-баннеры</b> — красивые неоновые и VIP-плашки ` +
     `из текста без фотошопа (<code>ПРАЙС</code>, <code>ОТЗЫВЫ</code>, <code>ПОДПИСАТЬСЯ</code>).\n` +
-    `${E.SMILE_SPARKLE.html()} <b>Премиум эмодзи</b> — точный формат <code>100×100 px</code>, ` +
+    `${E.SMILE_SPARKLE.html()} <b>Премиум эмодзи</b> — TGS 512×512, WebM и картинки 100×100, ` +
     `чистый приём целых альбомов, редактор пака и своя обложка.\n` +
     `${E.STICKER.html()} <b>Стикерпаки</b> — lossless <code>512 px</code> без потери качества, ` +
     `обводка, скругление и мягкая тень.\n` +
@@ -437,9 +437,10 @@ export function infoCaption(brandName: string): string {
   );
 }
 
-export function quickAlbumCaption(count: number, video = false): string {
+export function quickAlbumCaption(count: number, video = false, tgs = false): string {
   return (
     `${E.FLASH.html()} <b>Принято файлов: ${count}</b>\n\n` +
+    (tgs ? "<blockquote>TGS передаётся без изменений. Для эмодзи и стикеров нужен холст 512×512, 60 FPS, до 3 с и 64 КБ.</blockquote>\n" : "") +
     (video ? "<blockquote>WebM загружается без изменений. Нужен VP9 без звука, до 3 с, 30 FPS и 256 КБ. Для эмодзи — 100×100, для стикеров — 512 px по длинной стороне.</blockquote>\n" : "") +
     "Выбери размер для быстрой сборки. Для своего названия нажми «Назвать». Теги подберу по именам файлов."
   );

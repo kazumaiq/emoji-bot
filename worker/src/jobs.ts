@@ -1,3 +1,4 @@
+import { checkTgs } from "./tgs.ts";
 import { packInput } from "./tags.ts";
 import { checkWebm, source } from "./pack_media.ts";
 /** Batched Durable Object Alarm job runner for Puzzles, Custom Emoji Packs, and Sticker Packs.
@@ -338,6 +339,12 @@ async function uploadPackItem(tg: TelegramClient, job: BuildJob, value: string, 
   const stem = job.kind + "_" + String(index + 1).padStart(3, "0");
   const raw = await tg.downloadFile(item.id);
   try {
+    if (item.tgs) {
+      await checkTgs(raw);
+      return await tg.uploadStickerFile(job.userId, {
+        bytes: raw, filename: stem + ".tgs", contentType: "application/x-tgsticker",
+      }, "animated");
+    }
     if (item.video) {
       checkWebm(raw, emoji);
       return await tg.uploadStickerFile(job.userId, {

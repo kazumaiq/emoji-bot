@@ -1,3 +1,5 @@
+import { gzipSync } from "node:zlib";
+import { checkTgs } from "../src/tgs.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -138,5 +140,78 @@ test("a skipped replacement never causes deletion of the remaining originals", a
   for (let i = 0; i < 5 && t.storage.getNextJob(); i++) await processNextJobStep(t.tg, t.storage);
   assert.equal(t.stickers.length, 4);
   assert.match(t.messages.at(-1).text, /Удаление оставшихся эмодзи остановлено/);
+  t.db.close();
+});
+
+const tgs = (patch = {}) => gzipSync(JSON.stringify({
+  tgs: 1, v: "5.7.4", w: 512, h: 512, fr: 60, ip: 0, op: 180,
+  layers: [{ ty: 4, ip: 0, op: 180, shapes: [{ ty: "el", s: { k: [80, 80] } }] }],
+  ...patch,
+}));
+
+test("TGS validates gzip, dimensions, frame rate, duration and size limits", async () => {
+  await checkTgs(tgs());
+  await assert.rejects(checkTgs(tgs({ w: 100 })), /512/);
+  await assert.rejects(checkTgs(tgs({ fr: 30 })), /60 FPS/);
+  await assert.rejects(checkTgs(tgs({ op: 181 })), /3 секунд/);
+  await assert.rejects(checkTgs(tgs({ layers: [] })), /слоёв/);
+  await assert.rejects(checkTgs(Buffer.alloc(65537)), /64 КБ/);
+  await assert.rejects(checkTgs(tgs({ extra: "a".repeat(4200000) })), /4 МБ/);
+  await assert.rejects(checkTgs(tgs().subarray(0, 20)), /распаковать/);
+});
+
+for (const mode of ["emoji", "sticker", "append", "replace"]) {
+  test(`TGS ${mode}: document and forwarded animation keep bytes, format and tags`, async () => {
+    const t = setup(2);
+    const originals = [tgs(), tgs({ op: 90 })];
+    const inputs = [], uploads = [];
+    t.tg.downloadFile = id => originals[Number(id)];
+    t.tg.uploadStickerFile = (uid, asset, format) => {
+      uploads.push({ asset, format });
+      return { file_id: "animated" + uploads.length };
+    };
+    t.tg.createNewStickerSet = set => inputs.push(...set.stickers);
+    const replace = t.tg.replaceStickerInSet, append = t.tg.addStickerToSet;
+    t.tg.replaceStickerInSet = (...args) => { inputs.push(args[3]); replace(...args); };
+    t.tg.addStickerToSet = params => { inputs.push(params.sticker); append(params); };
+    if (mode === "replace") await t.click("pack:replace:1");
+    if (mode === "append") await t.click("emj:use:1");
+    await t.msg({ document: { file_id: "0", file_name: "01_Love.TGS", mime_type: "application/octet-stream" }, media_group_id: "a" });
+    await t.msg({ sticker: { file_id: "1", is_animated: true, emoji: "⭐" }, media_group_id: "a" });
+    await t.flush();
+    if (mode === "replace") {
+      await t.click(t.button());
+      await t.click(t.button());
+    } else if (mode === "append") {
+      await t.click("emj:publish");
+    } else {
+      assert.match(t.messages.at(-1).text, /TGS/);
+      assert.doesNotMatch(JSON.stringify(t.messages.at(-1).replyMarkup), /quick:puzzle/);
+      await t.click(t.button().replace("fast_emoji", "fast_" + mode));
+    }
+    for (let i = 0; i < 8 && t.storage.getNextJob(); i++) await processNextJobStep(t.tg, t.storage);
+    assert.equal(uploads.length, 2);
+    uploads.forEach(({ asset, format }, i) => {
+      assert.equal(asset.bytes, originals[i]);
+      assert.match(asset.filename, /\.tgs$/);
+      assert.equal(format, "animated");
+    });
+    assert.deepEqual(inputs.map(s => s.format), ["animated", "animated"]);
+    assert.deepEqual(inputs.map(s => s.emoji_list[0]), ["❤️", "⭐"]);
+    t.db.close();
+  });
+}
+
+test("invalid TGS prevents replacing any original emoji", async () => {
+  const t = setup(2);
+  await t.click("pack:replace:1");
+  await t.msg({ document: { file_id: "a", mime_type: "application/x-tgsticker", file_name: "broken.tgs" } });
+  await t.flush();
+  await t.click(t.button());
+  await t.click(t.button());
+  t.tg.downloadFile = () => gzipSync("broken");
+  await processNextJobStep(t.tg, t.storage);
+  assert.deepEqual(t.stickers.map(s => s.file_id), ["old0", "old1"]);
+  assert.match(t.messages.at(-1).text, /broken\.tgs/);
   t.db.close();
 });

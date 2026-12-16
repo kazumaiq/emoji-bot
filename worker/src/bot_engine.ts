@@ -1,3 +1,4 @@
+import { isTgs, MAX_TGS_BYTES } from "./tgs.ts";
 import { isWebm, ordered, packSource, source } from "./pack_media.ts";
 /** Complete Telegram Emoji, Sticker & Seamless Puzzle Studio update handler engine. */
 
@@ -335,11 +336,13 @@ export class BotEngine {
             `quick:${album.userId}`,
             JSON.stringify({ fileId: files[0], fileIds: files, info: fallbackInfo, token }),
           );
-          const video = files.some(file => source(file).video);
+          const items = files.map(source);
+          const video = items.some(item => item.video);
+          const tgs = items.some(item => item.tgs);
           await this.tg.sendMessage({
             chatId: album.chatId,
-            text: quickAlbumCaption(files.length, video),
-            replyMarkup: quickAlbumKb(files.length, token, !source(files[0]).video),
+            text: quickAlbumCaption(files.length, video, tgs),
+            replyMarkup: quickAlbumKb(files.length, token, !items[0].video && !items[0].tgs, tgs),
           });
         }
       } catch (err) {
@@ -359,6 +362,14 @@ export class BotEngine {
     let fileSize: number | undefined;
     let hintInfo: ImageInfo | undefined;
 
+    if (isTgs(message)) {
+      const file = message.document ?? message.sticker!;
+      if (needDownload) return { fileId: "", error: "Для пазла или обложки нужна статичная картинка." };
+      if ((file.file_size ?? 0) > MAX_TGS_BYTES) {
+        return { fileId: "", error: "TGS больше 64 КБ. Уменьши размер и отправь снова." };
+      }
+      return { fileId: packSource(message, file.file_id) };
+    }
     if (isWebm(message)) {
       const video = message.document ?? message.video ?? message.sticker!;
       if (needDownload) return { fileId: "", error: "Для пазла или обложки нужна картинка." };
@@ -374,7 +385,7 @@ export class BotEngine {
       if (!["image/png", "image/webp", "image/jpeg", "image/svg+xml"].includes(mime) && !ALLOWED_EXTS.has(ext)) {
         return {
           fileId: "",
-          error: "Поддерживаются PNG, WebP, JPG, SVG и WebM VP9.",
+          error: "Поддерживаются TGS, WebM VP9, PNG, WebP, JPG и SVG.",
         };
       }
       fileId = doc.file_id;
@@ -393,13 +404,6 @@ export class BotEngine {
       };
     } else if (message.sticker) {
       const st = message.sticker;
-      if (st.is_animated || st.is_video) {
-        return {
-          fileId: "",
-          error:
-            "Анимированные и видео-стикеры не поддерживаются — отправь <b>обычный статичный стикер</b>, <b>PNG</b> или <b>фото</b>.",
-        };
-      }
       fileId = st.file_id;
       fileSize = st.file_size;
       hintInfo = {
@@ -1145,7 +1149,7 @@ export class BotEngine {
     const uid = from.id;
     this.storage.ensureUser(uid, from.username ?? null, from.first_name ?? "");
 
-    if (message.media_group_id || message.document || message.video || isWebm(message)) {
+    if (message.media_group_id || message.document || message.video || isWebm(message) || isTgs(message)) {
       const extracted = await this.extractImageFromMessage(message, false);
       if (extracted.error || !extracted.fileId) {
         await this.tg.sendMessage({ chatId: message.chat.id, text: extracted.error ?? "Файл пропущен" });
@@ -2689,7 +2693,7 @@ export class BotEngine {
     const user = this.storage.getUser(uid);
     const progressMsg = await this.tg.sendMessage({
       chatId: cb.message.chat.id,
-      text: `<blockquote>${E.LOADING.html()} Подготавливаю ${fileIds.length} эмодзи (100×100 px)…</blockquote>`,
+      text: `<blockquote>${E.LOADING.html()} Подготавливаю ${fileIds.length} эмодзи…</blockquote>`,
     });
 
     this.storage.clearQueue("emj", uid);
